@@ -21,8 +21,16 @@ model is a configuration contract, not evidence that any geography or dataset
 has been validated. Data ingestion, geographic accessibility analysis,
 health-equity measures, optimization, simulation, AI planning, impact
 evaluation, authentication, and clinical workflows are **not implemented**.
-No real or synthetic healthcare datasets are included or connected; the
-application makes no population, access, or impact estimates.
+An offline synthetic pipeline is implemented for testing. It creates clearly
+fictional administrative, population, facility, settlement, and road datasets
+under a dedicated study-area namespace. The synthetic pipeline does not create
+real-world coverage or access estimates.
+
+The `/data` Data Explorer shows the persisted catalog and quality reports for
+actual pipeline outputs. It also supports importing local CSV or GeoJSON data.
+Imported data remains unvalidated until explicitly checked. Read-only API
+endpoints expose `/api/study-areas`, `/api/data/catalog`, `/api/data/status`,
+and `/api/data/quality`.
 
 ## Global-first architecture
 
@@ -86,6 +94,57 @@ python -m mypy app
 python scripts/check_python_ratio.py
 git diff --check
 ```
+
+## Synthetic Phase 2 pipeline
+
+Run the deterministic offline pipeline:
+
+```powershell
+python scripts/run_synthetic_pipeline.py
+```
+
+It writes separate synthetic outputs below `data/processed/<study-area-id>/`
+and persistent metadata below `data/metadata/`. Both locations are ignored by
+Git. Outputs are classified as synthetic and must not be used for real
+planning.
+
+## Real-data acquisition
+
+The reproducible real-study-area command is:
+
+```powershell
+python scripts/acquire_real_study_area.py `
+  --study-area-id morocco-azilal `
+  --country-code MA `
+  --iso3 MAR `
+  --country-name Morocco `
+  --administrative-area Azilal `
+  --administrative-level 2 `
+  --population-year 2025 `
+  --population-resolution 1km `
+  --travel-mode driving `
+  --boundary-buffer-meters 2000 `
+  --timezone Africa/Casablanca `
+  --currency MAD
+```
+
+The command acquires a boundary, population raster, healthcare facilities,
+and a bounded driving network. It registers the study area only after the
+operation reaches the full pipeline; provider failures remain explicit and do
+not fall back to synthetic datasets.
+
+For offline OSM recovery, download or cache the configurable PBF at
+`data/raw/osm/morocco-latest.osm.pbf`, then run:
+
+```powershell
+python scripts/acquire_real_study_area_offline.py
+```
+
+The offline pipeline uses a 10 km OSM buffer for Azilal and registers
+`morocco-azilal` only after boundary, population, facility, and road validation
+passes. The PBF source is
+<https://download.geofabrik.de/africa/morocco-latest.osm.pbf>, licensed under
+OpenStreetMap terms and excluded from Git.
 
 The ratio script measures non-blank source lines in Python against source lines
 in the project, excluding virtual environments, generated/build output,

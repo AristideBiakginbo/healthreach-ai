@@ -1,8 +1,27 @@
 """Public, workspace, and diagnostics pages."""
 
+import hashlib
+import json
+from pathlib import Path
+
 from nicegui import ui
+from nicegui.events import UploadEventArguments
 
 from app.config import get_settings
+from app.data_engineering.catalog import (
+    list_catalog,
+    list_study_areas,
+    save_catalog_records,
+)
+from app.data_engineering.ingestion import import_local_geodata
+from app.data_engineering.pipeline import run_synthetic_pipeline
+from app.data_engineering.schemas import (
+    DataClassification,
+    DatasetCatalogRecord,
+    DatasetStatus,
+    ValidationStatus,
+)
+from app.data_engineering.storage import study_area_directory
 from app.ui.components import (
     render_brand_lockup,
     render_empty_state,
@@ -128,6 +147,14 @@ def register_pages() -> None:
                                             "workspace-nav-icon"
                                         ).props("aria-hidden=true")
                                         ui.label(label).classes("workspace-nav-label")
+                                elif label == "Data Explorer":
+                                    with ui.link(target="/data").props(
+                                        'aria-label="Data Explorer"'
+                                    ).classes("workspace-nav-link"):
+                                        ui.icon(icon).classes(
+                                            "workspace-nav-icon"
+                                        ).props("aria-hidden=true")
+                                        ui.label(label).classes("workspace-nav-label")
                                 else:
                                     with ui.element("div").props(
                                         f'role="link" aria-disabled="true" '
@@ -157,22 +184,333 @@ def register_pages() -> None:
                             ui.icon("chevron_right").props("aria-hidden=true")
                             ui.label("Overview").classes("breadcrumb-current")
                     with ui.element("div").classes("workspace-topbar-end"):
-                        ui.button("No area", icon="public").props(
-                            'disable flat aria-label="Study area selector; no validated '
-                            'study areas are available"'
-                        ).classes("study-area-selector").style(
-                            "color: #64748B !important;"
-                        )
+                        areas = list_study_areas()
+                        if areas:
+                            real_area = next(
+                                (
+                                    area
+                                    for area in areas
+                                    if area.study_area_id == "morocco-azilal"
+                                ),
+                                areas[0],
+                            )
+                            ui.button(
+                                real_area.administrative_region or real_area.country_name,
+                                icon="public",
+                            ).props(
+                                'disable flat aria-label="Study area selector"'
+                            ).classes("study-area-selector")
+                        else:
+                            ui.button("No area", icon="public").props(
+                                'disable flat aria-label="Study area selector; no validated '
+                                'study areas are available"'
+                            ).classes("study-area-selector")
 
                 with ui.element("main").classes("workspace-content"):
                     render_page_heading(
                         "Overview",
                         "A global workspace for healthcare access planning.",
                     )
-                    render_empty_state(
-                        "No study areas available.",
-                        "No validated study areas or datasets are connected.",
+                    if areas:
+                        overview_real_area = next(
+                            (
+                                area
+                                for area in areas
+                                if area.study_area_id == "morocco-azilal"
+                            ),
+                            None,
+                        )
+                        if overview_real_area:
+                            with ui.element("section").classes("empty-state"):
+                                ui.icon("public").classes("empty-state-icon")
+                                ui.label(
+                                    overview_real_area.administrative_region
+                                    or overview_real_area.country_name
+                                ).classes("empty-state-title")
+                                ui.label(
+                                    "Real boundary, population, facilities, "
+                                    "and roads are available."
+                                ).classes("empty-state-copy")
+                        else:
+                            render_empty_state(
+                                "No validated study areas available.",
+                                "No real study area is currently marked validated.",
+                            )
+                    else:
+                        render_empty_state(
+                            "No study areas available.",
+                            "No validated study areas or datasets are connected.",
+                        )
+
+    @ui.page("/data")
+    def data_explorer_page(study_area_id: str | None = None) -> None:
+        apply_theme()
+        navigation_toggled = False
+        layout = ui.element("div").classes("workspace-shell")
+
+        def toggle_navigation() -> None:
+            nonlocal navigation_toggled
+            navigation_toggled = not navigation_toggled
+            if navigation_toggled:
+                layout.classes(add="navigation-toggled")
+            else:
+                layout.classes(remove="navigation-toggled")
+
+        def run_synthetic() -> None:
+            result = run_synthetic_pipeline()
+            ui.notify(
+                f"Synthetic pipeline completed: {result['dataset_count']} datasets.",
+                type="positive",
+            )
+            ui.navigate.reload()
+
+        with layout:
+            with ui.element("aside").props(
+                'id="workspace-sidebar" aria-label="Workspace navigation"'
+            ).classes("workspace-sidebar"):
+                with ui.element("div").classes("workspace-sidebar-brand"):
+                    render_brand_lockup()
+                    ui.button(
+                        "Close",
+                        icon="close",
+                        on_click=toggle_navigation,
+                    ).props('aria-label="Close navigation" flat').classes(
+                        "sidebar-close-button"
                     )
+                with ui.element("nav").props(
+                    'aria-label="Product sections"'
+                ).classes("workspace-sidebar-content"):
+                    for group_name, items in WORKSPACE_NAVIGATION_GROUPS:
+                        with ui.element("div").classes("workspace-nav-group"):
+                            if group_name:
+                                ui.label(group_name).classes("workspace-nav-heading")
+                            for label, icon, is_active in items:
+                                if label == "Data Explorer":
+                                    with ui.link(target="/data").props(
+                                        'aria-label="Data Explorer" aria-current="page"'
+                                    ).classes(
+                                        "workspace-nav-link workspace-nav-link-active"
+                                    ):
+                                        ui.icon(icon).classes(
+                                            "workspace-nav-icon"
+                                        ).props("aria-hidden=true")
+                                        ui.label(label).classes("workspace-nav-label")
+                                elif is_active:
+                                    with ui.link(target="/workspace").props(
+                                        'aria-label="Overview"'
+                                    ).classes("workspace-nav-link"):
+                                        ui.icon(icon).classes(
+                                            "workspace-nav-icon"
+                                        ).props("aria-hidden=true")
+                                        ui.label(label).classes("workspace-nav-label")
+                                else:
+                                    with ui.element("div").props(
+                                        f'role="link" aria-disabled="true" '
+                                        f'aria-label="{label}, planned"'
+                                    ).classes("workspace-nav-disabled"):
+                                        ui.icon(icon).classes(
+                                            "workspace-nav-icon"
+                                        ).props("aria-hidden=true")
+                                        ui.label(label).classes("workspace-nav-label")
+
+            with ui.element("div").classes("workspace-main"):
+                with ui.element("header").classes("workspace-topbar"):
+                    with ui.element("div").classes("workspace-topbar-start"):
+                        ui.button(
+                            "Menu",
+                            icon="menu",
+                            on_click=toggle_navigation,
+                        ).props('aria-controls="workspace-sidebar" flat').classes(
+                            "workspace-topbar-button"
+                        )
+                        with ui.element("nav").props(
+                            'aria-label="Breadcrumb"'
+                        ).classes("breadcrumbs"):
+                            ui.label("Workspace")
+                            ui.icon("chevron_right").props("aria-hidden=true")
+                            ui.label("Data Explorer").classes("breadcrumb-current")
+                    with ui.element("div").classes("workspace-topbar-end"):
+                        study_areas = list_study_areas()
+                        study_area_options = {
+                            item.study_area_id: item.study_area_id
+                            for item in study_areas
+                        }
+                        selected_study_area = (
+                            study_area_id
+                            if study_area_id in study_area_options
+                            else (
+                                "morocco-azilal"
+                                if "morocco-azilal" in study_area_options
+                                else (
+                                    study_areas[0].study_area_id
+                                    if study_areas
+                                    else None
+                                )
+                            )
+                        )
+                        ui.select(
+                            study_area_options,
+                            value=selected_study_area,
+                            label="Study area",
+                            on_change=lambda event: ui.navigate.to(
+                                f"/data?study_area_id={event.value}"
+                            ),
+                        ).props("dense outlined").classes("data-study-selector")
+
+                with ui.element("main").classes("workspace-content"):
+                    render_page_heading(
+                        "Data Explorer",
+                        "Dataset catalog, provenance, and validation status.",
+                    )
+                    catalog = list_catalog(selected_study_area)
+                    with ui.element("div").classes("data-toolbar"):
+                        with ui.row().classes("data-toolbar-actions"):
+                            ui.button(
+                                "Run synthetic pipeline",
+                                icon="play_arrow",
+                                on_click=run_synthetic,
+                            ).props("no-caps unelevated").classes(
+                                "action-primary-button"
+                            )
+
+                            async def handle_upload(
+                                event: UploadEventArguments,
+                            ) -> None:
+                                areas = list_study_areas()
+                                if not areas:
+                                    ui.notify(
+                                        "Create or run a synthetic study area before importing.",
+                                        type="warning",
+                                    )
+                                    return
+                                study_area_id = areas[0].study_area_id
+                                name = Path(event.file.name).name
+                                suffix = Path(name).suffix.lower()
+                                if suffix not in {".csv", ".geojson", ".json"}:
+                                    ui.notify(
+                                        "Supported imports: CSV or GeoJSON.",
+                                        type="negative",
+                                    )
+                                    return
+                                raw_directory = Path("data") / "raw" / study_area_id
+                                raw_directory.mkdir(parents=True, exist_ok=True)
+                                source_path = raw_directory / name
+                                content = await event.file.read()
+                                source_path.write_bytes(content)
+                                destination = (
+                                    study_area_directory(study_area_id)
+                                    / ("import.geojson" if suffix != ".csv" else "import.gpkg")
+                                )
+                                frame = import_local_geodata(
+                                    source_path,
+                                    destination,
+                                    "other",
+                                )
+                                checksum = hashlib.sha256(destination.read_bytes()).hexdigest()
+                                dataset_id = f"{study_area_id}-local-import"
+                                save_catalog_records([DatasetCatalogRecord(
+                                    dataset_id=dataset_id,
+                                    study_area_id=study_area_id,
+                                    dataset_name=name,
+                                    source_organization="Local import",
+                                    source_url=None,
+                                    license_status="Unknown",
+                                    download_timestamp=None,
+                                    file_checksum=f"sha256:{checksum}",
+                                    data_format=suffix.removeprefix(".").upper(),
+                                    crs=str(frame.crs) if frame.crs else None,
+                                    record_count=len(frame),
+                                    classification=DataClassification.REAL,
+                                    availability_status=DatasetStatus.DOWNLOADED,
+                                    validation_status=ValidationStatus.NOT_ASSESSED,
+                                    known_limitations=(
+                                        "Imported data has not been operationally validated.",
+                                    ),
+                                )])
+                                ui.notify("Data imported; validation required.", type="warning")
+                                ui.navigate.reload()
+
+                            ui.upload(
+                                label="Import data",
+                                auto_upload=True,
+                                on_upload=handle_upload,
+                            ).props("accept=.csv,.geojson,.json").classes("data-upload")
+
+                    catalog_rows = [
+                        {
+                            "Dataset": record.dataset_name,
+                            "Study area": record.study_area_id,
+                            "Source": record.source_organization,
+                            "Classification": record.classification.value,
+                            "Status": record.validation_status.value,
+                            "Records": (
+                                str(record.record_count)
+                                if record.record_count is not None
+                                else "Unavailable"
+                            ),
+                        }
+                        for record in catalog
+                    ]
+                    if catalog_rows:
+                        ui.table(
+                            columns=[
+                                {"name": "Dataset", "label": "Dataset", "field": "Dataset"},
+                                {
+                                    "name": "Study area",
+                                    "label": "Study area",
+                                    "field": "Study area",
+                                },
+                                {"name": "Source", "label": "Source", "field": "Source"},
+                                {
+                                    "name": "Classification",
+                                    "label": "Classification",
+                                    "field": "Classification",
+                                },
+                                {"name": "Status", "label": "Status", "field": "Status"},
+                                {"name": "Records", "label": "Records", "field": "Records"},
+                            ],
+                            rows=catalog_rows,
+                            row_key="Dataset",
+                        ).classes("data-table").props("flat bordered")
+                    else:
+                        render_empty_state(
+                            "No datasets available.",
+                            "Run the synthetic pipeline or import local data.",
+                        )
+
+                    quality_reports: dict[str, dict[str, object]] = {}
+                    filtered_quality_areas = (
+                        [area for area in study_areas if area.study_area_id == selected_study_area]
+                        if selected_study_area
+                        else []
+                    )
+                    for area in filtered_quality_areas:
+                        quality_path = (
+                            study_area_directory(area.study_area_id) / "quality.json"
+                        )
+                        if quality_path.exists():
+                            quality_reports.update(
+                                json.loads(quality_path.read_text(encoding="utf-8"))
+                            )
+                    with ui.element("section").classes("quality-panel"):
+                        ui.label("Quality inspection").classes("quality-heading")
+                        if quality_reports:
+                            for dataset_id, report in quality_reports.items():
+                                if not isinstance(report, dict):
+                                    continue
+                                with ui.element("div").classes("quality-row"):
+                                    ui.label(dataset_id).classes("quality-dataset")
+                                    record_count = report.get("record_count")
+                                    readiness = report.get("readiness_status", "loaded")
+                                    if record_count is None:
+                                        ui.label(str(readiness)).classes("quality-copy")
+                                    else:
+                                        ui.label(
+                                            f"Records: {record_count} · "
+                                            f"Readiness: {readiness}"
+                                        ).classes("quality-copy")
+                        else:
+                            ui.label("No quality reports loaded.").classes("quality-copy")
 
     @ui.page("/status")
     def technical_status_page() -> None:

@@ -23,7 +23,11 @@ credentials.*
 # Large raw or externally sourced datasets
 data/raw/
 data/external/
+data/processed/
+data/synthetic/
+data/metadata/
 
 # Local application state
 .coverage
 htmlcov/
+cache/

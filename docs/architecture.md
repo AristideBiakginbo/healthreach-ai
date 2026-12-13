@@ -25,6 +25,22 @@ tests/
 scripts/
 ```
 
+## Phase 2 data engineering boundary
+
+The `app/data_engineering/` package implements local, study-area-scoped
+metadata, schemas, validation, catalog persistence, provider adapters, and an
+offline synthetic pipeline. It does not implement accessibility scoring,
+optimization, or AI planning.
+
+Data is isolated by a validated study-area namespace. Persistent JSON metadata
+is stored below `data/metadata/`; processed outputs below
+`data/processed/<study-area-id>/`; raw downloads below ignored `data/raw/`.
+No absolute user-controlled path is exposed by the API or UI.
+
+The synthetic pipeline is deterministic and does not replace real provider
+results. Provider adapters are candidates and external downloads remain
+unvalidated until catalog and quality checks are complete.
+
 `GET /api/health` is a liveness signal only. There is no database, external
 service integration, health dataset, or readiness aggregation.
 

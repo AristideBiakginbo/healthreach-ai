@@ -95,6 +95,12 @@ Implement a filter bar, KPI display, data table, loading/error state, dialog,
 tooltip, or notification only when a current workflow needs it. Do not create
 placeholder abstractions or pretend data components.
 
+The Data Explorer uses one compact page header, a study-area selector, concise
+pipeline actions, a table for persisted datasets, and a separate quality panel.
+Show provenance and availability values from the catalog. Use explicit
+“Unavailable,” “Not loaded,” “Failed,” or “Validated” states instead of fake
+metrics or progress indicators.
+
 ## Accessibility
 
 - Provide semantic headings and navigation landmarks.

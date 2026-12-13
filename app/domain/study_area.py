@@ -4,6 +4,7 @@ from enum import StrEnum
 from typing import Annotated, Self
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+import pycountry
 from pydantic import (
     BaseModel,
     ConfigDict,
@@ -88,4 +89,11 @@ class StudyArea(BaseModel):
             ZoneInfo(value)
         except ZoneInfoNotFoundError as error:
             raise ValueError("timezone must be a recognized IANA timezone") from error
+        return value
+
+    @field_validator("iso_country_code")
+    @classmethod
+    def iso_country_code_must_be_assigned(cls, value: str) -> str:
+        if pycountry.countries.get(alpha_2=value) is None:
+            raise ValueError("iso_country_code must be an assigned ISO 3166-1 alpha-2 code")
         return value

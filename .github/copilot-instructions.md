@@ -27,3 +27,8 @@
   behavior and preserve the 90% Python source-line threshold.
 - Use the existing Ruff, Pytest, and Mypy configuration and update directly
   related documentation when needed.
+- In Phase 2, every provider is a candidate until a specific product, license,
+  provenance, coverage, and quality are verified for the selected study area.
+- Keep real and synthetic datasets physically and logically separate. Persist
+  study-area and catalog metadata below `data/metadata/` and processed outputs
+  below `data/processed/<study-area-id>/`. Never expose absolute local paths.

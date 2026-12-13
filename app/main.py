@@ -4,6 +4,7 @@ import uvicorn
 from fastapi import FastAPI
 from nicegui import ui
 
+from app.api.data import router as data_router
 from app.api.health import router as health_router
 from app.config import get_settings
 from app.ui.pages import register_pages
@@ -15,6 +16,7 @@ app = FastAPI(
     version="0.1.0",
 )
 app.include_router(health_router)
+app.include_router(data_router)
 register_pages()
 ui.run_with(app, title=settings.app_name, dark=False, show_welcome_message=False)
 

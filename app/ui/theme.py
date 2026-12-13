@@ -471,6 +471,91 @@ def apply_theme() -> None:
           .diagnostics-state-planned { color: var(--hr-warning-text); }
           .diagnostics-actions { display: flex; gap: 12px; margin-top: 18px; }
           .tabular-nums { font-variant-numeric: tabular-nums; }
+          .data-study-selector {
+            min-width: 170px;
+            max-width: 220px;
+          }
+          .data-toolbar {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            margin-bottom: 12px;
+          }
+          .data-toolbar-actions {
+            align-items: center;
+            gap: 10px;
+          }
+          .action-primary-button {
+            min-height: 36px;
+            color: #FFFFFF !important;
+            border-radius: var(--hr-radius-sm);
+            background: var(--hr-primary) !important;
+            font-size: 13px;
+          }
+          .action-primary-button:hover {
+            background: var(--hr-primary-hover) !important;
+          }
+          .data-upload {
+            min-height: 36px;
+          }
+          .data-upload .q-btn {
+            min-height: 36px;
+            color: var(--hr-text) !important;
+            border: 1px solid var(--hr-border);
+            border-radius: var(--hr-radius-sm);
+            background: var(--hr-surface) !important;
+          }
+          .data-table {
+            width: 100%;
+            border: 1px solid var(--hr-border);
+            border-radius: var(--hr-radius-md);
+            background: var(--hr-surface);
+          }
+          .data-table .q-table__card,
+          .data-table .q-table {
+            background: var(--hr-surface);
+          }
+          .data-table th {
+            color: var(--hr-secondary);
+            font-size: 11px;
+            font-weight: 700;
+          }
+          .data-table td {
+            color: var(--hr-text);
+            font-size: 12px;
+            font-variant-numeric: tabular-nums;
+          }
+          .quality-panel {
+            margin-top: 16px;
+            border: 1px solid var(--hr-border);
+            border-radius: var(--hr-radius-md);
+            background: var(--hr-surface);
+          }
+          .quality-heading {
+            padding: 12px 14px;
+            border-bottom: 1px solid var(--hr-border);
+            color: var(--hr-text);
+            font-size: 14px;
+            font-weight: 650;
+          }
+          .quality-row {
+            display: grid;
+            grid-template-columns: minmax(180px, 0.7fr) minmax(0, 1.3fr);
+            gap: 12px;
+            padding: 10px 14px;
+            border-bottom: 1px solid var(--hr-border);
+          }
+          .quality-row:last-child { border-bottom: 0; }
+          .quality-dataset {
+            color: var(--hr-text);
+            font-size: 12px;
+            font-weight: 600;
+          }
+          .quality-copy {
+            color: var(--hr-secondary);
+            font-size: 12px;
+          }
+          .quality-panel > .quality-copy { display: block; padding: 12px 14px; }
           @media (max-width: 760px) {
             .public-header-inner, .landing-main, .public-footer-inner,
             .diagnostics-main, .diagnostics-header-inner {
@@ -525,6 +610,13 @@ def apply_theme() -> None:
             .diagnostics-row { grid-template-columns: 1fr auto; gap: 4px 12px; }
             .diagnostics-copy { grid-column: 1 / -1; grid-row: 2; }
             .diagnostics-state { grid-column: 2; grid-row: 1; }
+            .data-study-selector { min-width: 128px; max-width: 150px; }
+            .data-toolbar, .data-toolbar-actions { align-items: stretch; }
+            .data-toolbar-actions { width: 100%; flex-direction: column; }
+            .data-toolbar-actions .q-btn,
+            .data-upload { width: 100%; }
+            .data-table { overflow-x: auto; }
+            .quality-row { grid-template-columns: 1fr; gap: 4px; }
           }
           @media (prefers-reduced-motion: reduce) {
             *, *::before, *::after {
