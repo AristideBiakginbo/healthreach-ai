@@ -1,25 +1,44 @@
 # HealthReach AI
 
-**Bring healthcare closer to everyone.**
+- Product-facing brand: **HealthReach**
+- Tagline: **Bring healthcare closer to everyone.**
 
-HealthReach AI is a decision-support platform in development for understanding
-healthcare accessibility and planning mobile services. It is not a diagnosis,
-treatment, or clinical decision system.
+HealthReach AI is an international decision-support platform foundation for
+healthcare accessibility and resource planning. It is not a diagnosis,
+treatment, or clinical decision system, and it is not specific to any country.
 
-## Phase 1 status
+## Current status
 
-This repository contains the application foundation only:
+The application currently provides:
 
-- A responsive NiceGUI landing page and truthful technical status page.
+- A public landing page and an empty, responsive planning workspace.
 - A FastAPI `GET /api/health` liveness endpoint.
-- Environment-based configuration with `pydantic-settings`.
-- Initial tests, lint/type-check configuration, and a GitHub Actions workflow.
+- A separate technical diagnostics page at `/status`.
+- A reusable `StudyArea` configuration model with no operational areas or data.
 
-Geospatial analysis, data ingestion, health-equity measures, accessibility
-analysis, optimization, simulation, AI planning, impact evaluation,
-authentication, and clinical workflows are **not implemented**. No real or
-synthetic health or geographic datasets are included or connected. The
-application currently makes no population, access, or impact estimates.
+No country or region is currently represented as operational. The study-area
+model is a configuration contract, not evidence that any geography or dataset
+has been validated. Data ingestion, geographic accessibility analysis,
+health-equity measures, optimization, simulation, AI planning, impact
+evaluation, authentication, and clinical workflows are **not implemented**.
+No real or synthetic healthcare datasets are included or connected; the
+application makes no population, access, or impact estimates.
+
+## Global-first architecture
+
+Study areas are independent configurations identified with ISO 3166 alpha-2
+country-code format, administrative context, optional boundary references and
+bounds, projected CRS, population reference year, dataset references, travel
+mode, accessibility thresholds, timezone, currency, and data-availability
+state. The model validates identifier shape and configuration values; a future
+source catalog must verify assigned ISO codes and study-area data before a
+configuration is marked validated.
+
+Future provider adapters may support internationally available sources such
+as WorldPop, OpenStreetMap, geoBoundaries, WHO, World Bank, Humanitarian Data
+Exchange, and Copernicus, alongside documented national, regional, and local
+datasets. These are candidate sources only; none are connected today, and
+coverage and licensing must be checked for each study area.
 
 ## Requirements
 
@@ -48,7 +67,8 @@ python -m app.main
 ```
 
 Open <http://127.0.0.1:8080>. The API liveness response is available at
-<http://127.0.0.1:8080/api/health>; the technical status page is at
+<http://127.0.0.1:8080/api/health>; the planning workspace is at
+<http://127.0.0.1:8080/workspace>; diagnostics are at
 <http://127.0.0.1:8080/status>.
 
 The health endpoint indicates only that the application process can respond.
@@ -72,9 +92,11 @@ in the project, excluding virtual environments, generated/build output,
 vendored code, and raw or external data directories. Its 90% threshold is a
 project-source check, not a measure of repository file count.
 
-## Architecture and data
+## Architecture, data, and design
 
-See [docs/architecture.md](docs/architecture.md) for the modular-monolith
-boundaries and [docs/data-sources.md](docs/data-sources.md) for data
-provenance principles. Development and contribution guidance is in
-[CONTRIBUTING.md](CONTRIBUTING.md); security guidance is in [SECURITY.md](SECURITY.md).
+See [docs/architecture.md](docs/architecture.md) for the modular-monolith and
+global-first boundaries, [docs/data-sources.md](docs/data-sources.md) for data
+provenance principles, and [docs/design-system.md](docs/design-system.md) for
+the product UI conventions. Development and contribution guidance is in
+[CONTRIBUTING.md](CONTRIBUTING.md); security guidance is in
+[SECURITY.md](SECURITY.md).
