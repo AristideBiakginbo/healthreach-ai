@@ -556,6 +556,39 @@ def apply_theme() -> None:
             font-size: 12px;
           }
           .quality-panel > .quality-copy { display: block; padding: 12px 14px; }
+          .accessibility-content { max-width: 1180px; }
+          .accessibility-kpis {
+            display: grid;
+            grid-template-columns: repeat(4, minmax(0, 1fr));
+            gap: 8px;
+            margin-bottom: 12px;
+          }
+          .accessibility-kpi {
+            min-height: 72px;
+            padding: 12px 14px;
+            border: 1px solid var(--hr-border);
+            border-radius: var(--hr-radius-md);
+            background: var(--hr-surface);
+          }
+          .accessibility-kpi-value {
+            margin-top: 4px;
+            color: var(--hr-text);
+            font-size: 26px;
+            font-weight: 650;
+            line-height: 1.1;
+            font-variant-numeric: tabular-nums;
+          }
+          .accessibility-layout {
+            display: grid;
+            grid-template-columns: minmax(0, 2fr) minmax(260px, 0.8fr);
+            gap: 12px;
+          }
+          .accessibility-map {
+            width: 100%;
+            height: 470px;
+            border: 1px solid var(--hr-border);
+            border-radius: var(--hr-radius-md);
+          }
           @media (max-width: 760px) {
             .public-header-inner, .landing-main, .public-footer-inner,
             .diagnostics-main, .diagnostics-header-inner {
@@ -617,6 +650,9 @@ def apply_theme() -> None:
             .data-upload { width: 100%; }
             .data-table { overflow-x: auto; }
             .quality-row { grid-template-columns: 1fr; gap: 4px; }
+            .accessibility-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+            .accessibility-layout { grid-template-columns: 1fr; }
+            .accessibility-map { height: 360px; }
           }
           @media (prefers-reduced-motion: reduce) {
             *, *::before, *::after {

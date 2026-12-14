@@ -79,6 +79,14 @@ The extracted results contain 56 facilities: 33 doctors, 13 clinics, and
 85 weak components, 215,337 strong components, and a largest weak component
 of 431,878 nodes. GraphML reload and a shortest-path smoke test passed.
 
+## Phase 3 accessibility provenance
+
+The accessibility run consumes the validated Azilal boundary, WorldPop 2025
+1 km raster, OSM facilities, and the corrected OSM road GraphML. It does not
+create or infer new healthcare records. Population values remain modeled,
+facility records remain community-mapped observations, and road speeds are
+either parsed from `maxspeed` or estimated from a documented road profile.
+
 The geoBoundaries ADM1 attempt for Morocco was not successful in the current
 environment: the endpoint returned HTTP 404 for the bounded request. No
 Morocco or Azilal dataset was downloaded or validated. No WorldPop or OSM

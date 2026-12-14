@@ -9,6 +9,7 @@ from pydantic import BaseModel
 from app.data_engineering.catalog import list_catalog, list_study_areas
 from app.data_engineering.schemas import DatasetCatalogRecord
 from app.data_engineering.storage import study_area_directory
+from app.geospatial.service import run_accessibility
 
 router = APIRouter(prefix="/api", tags=["data"])
 
@@ -20,6 +21,12 @@ class DataStatus(BaseModel):
     study_area_count: int
     dataset_count: int
     validated_dataset_count: int
+
+
+class AccessibilityStatus(BaseModel):
+    study_area_id: str
+    available: bool
+    reason: str
 
 
 @router.get("/study-areas")
@@ -73,3 +80,64 @@ def get_data_quality(
         raise HTTPException(status_code=404, detail="quality report not found")
     payload = json.loads(quality_path.read_text(encoding="utf-8"))
     return dict(payload)
+
+
+@router.get("/accessibility/status")
+def get_accessibility_status(
+    study_area_id: str = Query(..., min_length=1, max_length=120),
+) -> AccessibilityStatus:
+    if "/" in study_area_id or "\\" in study_area_id or ".." in study_area_id:
+        raise HTTPException(status_code=422, detail="invalid study_area_id")
+    directory = study_area_directory(study_area_id)
+    required = (
+        "administrative.geojson",
+        "population.tif",
+        "facilities.geojson",
+        "roads.graphml",
+    )
+    missing = [name for name in required if not (directory / name).exists()]
+    if missing:
+        return AccessibilityStatus(
+            study_area_id=study_area_id,
+            available=False,
+            reason=f"Missing required datasets: {', '.join(missing)}",
+        )
+    return AccessibilityStatus(
+        study_area_id=study_area_id,
+        available=True,
+        reason="Required datasets are present.",
+    )
+
+
+@router.get("/accessibility/summary")
+def get_accessibility_summary(
+    study_area_id: str = Query(..., min_length=1, max_length=120),
+) -> dict[str, object]:
+    if "/" in study_area_id or "\\" in study_area_id or ".." in study_area_id:
+        raise HTTPException(status_code=422, detail="invalid study_area_id")
+    directory = study_area_directory(study_area_id)
+    try:
+        return run_accessibility(
+            study_area_id,
+            str(directory),
+        )
+    except (FileNotFoundError, ValueError, RuntimeError) as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+
+
+@router.get("/accessibility/results")
+def get_accessibility_results(
+    study_area_id: str = Query(..., min_length=1, max_length=120),
+) -> dict[str, object]:
+    return get_accessibility_summary(study_area_id)
+
+
+@router.get("/accessibility/coverage")
+def get_accessibility_coverage(
+    study_area_id: str = Query(..., min_length=1, max_length=120),
+) -> dict[str, object]:
+    summary = get_accessibility_summary(study_area_id)
+    return {
+        "study_area_id": study_area_id,
+        "coverage": summary["coverage"],
+    }

@@ -21,6 +21,7 @@ dependencies = [
     "networkx>=3.4,<4.0",
     "osmnx>=2.0,<3.0",
     "pyrosm>=0.6,<0.30",
+    "scipy>=1.14,<2.0",
 ]
 
 [project.optional-dependencies]
@@ -63,4 +64,8 @@ ignore_missing_imports = true
 
 [[tool.mypy.overrides]]
 module = ["geopandas.*", "pandas.*", "rasterio.*", "networkx.*", "shapely.*", "osmnx.*"]
+ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+module = ["scipy.*"]
 ignore_missing_imports = true

@@ -74,6 +74,22 @@ health information, or other sensitive data in this project.
 python -m app.main
 ```
 
+## Phase 3 accessibility
+
+Run the modeled accessibility pipeline:
+
+```powershell
+python scripts/run_accessibility.py `
+  --study-area-id morocco-azilal `
+  --thresholds 15,30,45,60,90,120
+```
+
+The result is written below
+`data/processed/morocco-azilal/accessibility-summary.json`.
+The `/accessibility` workspace and
+`/api/accessibility/summary` endpoint expose the same service results.
+These are planning estimates, not claims of real healthcare availability.
+
 Open <http://127.0.0.1:8080>. The API liveness response is available at
 <http://127.0.0.1:8080/api/health>; the planning workspace is at
 <http://127.0.0.1:8080/workspace>; diagnostics are at

@@ -15,7 +15,10 @@ def test_health_endpoint_reports_application_liveness() -> None:
     assert response.json() == {"status": "ok", "service": "HealthReach AI"}
 
 
-@pytest.mark.parametrize("route", ["/", "/workspace", "/data", "/status"])
+@pytest.mark.parametrize(
+    "route",
+    ["/", "/workspace", "/data", "/accessibility", "/status"],
+)
 def test_public_workspace_and_diagnostics_routes_return_pages(route: str) -> None:
     with TestClient(app) as client:
         response = client.get(route)
@@ -35,6 +38,16 @@ def test_data_api_returns_read_only_status_and_catalog() -> None:
     assert isinstance(catalog_response.json(), list)
     assert study_area_response.status_code == 200
     assert isinstance(study_area_response.json(), list)
+
+
+def test_accessibility_status_endpoint_validates_study_area() -> None:
+    with TestClient(app) as client:
+        response = client.get(
+            "/api/accessibility/status",
+            params={"study_area_id": "morocco-azilal"},
+        )
+    assert response.status_code == 200
+    assert response.json()["study_area_id"] == "morocco-azilal"
 
 
 def test_settings_load_environment_values(monkeypatch) -> None:

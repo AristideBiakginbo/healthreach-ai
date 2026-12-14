@@ -44,6 +44,13 @@ unvalidated until catalog and quality checks are complete.
 `GET /api/health` is a liveness signal only. There is no database, external
 service integration, health dataset, or readiness aggregation.
 
+## Phase 3 geospatial boundary
+
+`app/geospatial/` contains population raster conversion, projected snapping,
+road travel-time weights, reversed-graph Dijkstra, coverage metrics, caching,
+and a reusable accessibility service. It consumes validated study-area datasets
+and does not hardcode a country or territory.
+
 ## Global-first study areas
 
 `app/domain/study_area.py` defines a reusable `StudyArea` configuration with:

@@ -1,9 +1,12 @@
 """Public, workspace, and diagnostics pages."""
 
+import asyncio
 import hashlib
 import json
 from pathlib import Path
+from typing import cast
 
+import geopandas as gpd
 from nicegui import ui
 from nicegui.events import UploadEventArguments
 
@@ -22,6 +25,7 @@ from app.data_engineering.schemas import (
     ValidationStatus,
 )
 from app.data_engineering.storage import study_area_directory
+from app.geospatial.service import run_accessibility
 from app.ui.components import (
     render_brand_lockup,
     render_empty_state,
@@ -150,6 +154,14 @@ def register_pages() -> None:
                                 elif label == "Data Explorer":
                                     with ui.link(target="/data").props(
                                         'aria-label="Data Explorer"'
+                                    ).classes("workspace-nav-link"):
+                                        ui.icon(icon).classes(
+                                            "workspace-nav-icon"
+                                        ).props("aria-hidden=true")
+                                        ui.label(label).classes("workspace-nav-label")
+                                elif label == "Accessibility":
+                                    with ui.link(target="/accessibility").props(
+                                        'aria-label="Accessibility"'
                                     ).classes("workspace-nav-link"):
                                         ui.icon(icon).classes(
                                             "workspace-nav-icon"
@@ -291,6 +303,14 @@ def register_pages() -> None:
                                     ).classes(
                                         "workspace-nav-link workspace-nav-link-active"
                                     ):
+                                        ui.icon(icon).classes(
+                                            "workspace-nav-icon"
+                                        ).props("aria-hidden=true")
+                                        ui.label(label).classes("workspace-nav-label")
+                                elif label == "Accessibility":
+                                    with ui.link(target="/accessibility").props(
+                                        'aria-label="Accessibility"'
+                                    ).classes("workspace-nav-link"):
                                         ui.icon(icon).classes(
                                             "workspace-nav-icon"
                                         ).props("aria-hidden=true")
@@ -511,6 +531,219 @@ def register_pages() -> None:
                                         ).classes("quality-copy")
                         else:
                             ui.label("No quality reports loaded.").classes("quality-copy")
+
+    @ui.page("/accessibility")
+    def accessibility_page() -> None:
+        apply_theme()
+        navigation_toggled = False
+        layout = ui.element("div").classes("workspace-shell")
+
+        def toggle_navigation() -> None:
+            nonlocal navigation_toggled
+            navigation_toggled = not navigation_toggled
+            if navigation_toggled:
+                layout.classes(add="navigation-toggled")
+            else:
+                layout.classes(remove="navigation-toggled")
+
+        study_areas = list_study_areas()
+        selected_id = next(
+            (
+                area.study_area_id
+                for area in study_areas
+                if area.study_area_id == "morocco-azilal"
+            ),
+            study_areas[0].study_area_id if study_areas else None,
+        )
+
+        with layout:
+            with ui.element("aside").props(
+                'id="workspace-sidebar" aria-label="Workspace navigation"'
+            ).classes("workspace-sidebar"):
+                with ui.element("div").classes("workspace-sidebar-brand"):
+                    render_brand_lockup()
+                    ui.button(
+                        "Close",
+                        icon="close",
+                        on_click=toggle_navigation,
+                    ).props('aria-label="Close navigation" flat').classes(
+                        "sidebar-close-button"
+                    )
+                with ui.element("nav").props(
+                    'aria-label="Product sections"'
+                ).classes("workspace-sidebar-content"):
+                    for group_name, items in WORKSPACE_NAVIGATION_GROUPS:
+                        with ui.element("div").classes("workspace-nav-group"):
+                            if group_name:
+                                ui.label(group_name).classes("workspace-nav-heading")
+                            for label, icon, is_active in items:
+                                if label == "Accessibility":
+                                    with ui.link(target="/accessibility").props(
+                                        'aria-label="Accessibility" aria-current="page"'
+                                    ).classes(
+                                        "workspace-nav-link workspace-nav-link-active"
+                                    ):
+                                        ui.icon(icon).classes(
+                                            "workspace-nav-icon"
+                                        ).props("aria-hidden=true")
+                                        ui.label(label).classes("workspace-nav-label")
+                                elif label == "Data Explorer":
+                                    with ui.link(target="/data").props(
+                                        'aria-label="Data Explorer"'
+                                    ).classes("workspace-nav-link"):
+                                        ui.icon(icon).classes(
+                                            "workspace-nav-icon"
+                                        ).props("aria-hidden=true")
+                                        ui.label(label).classes("workspace-nav-label")
+                                elif is_active:
+                                    with ui.link(target="/workspace").props(
+                                        'aria-label="Overview"'
+                                    ).classes("workspace-nav-link"):
+                                        ui.icon(icon).classes(
+                                            "workspace-nav-icon"
+                                        ).props("aria-hidden=true")
+                                        ui.label(label).classes("workspace-nav-label")
+                                else:
+                                    with ui.element("div").props(
+                                        f'role="link" aria-disabled="true" '
+                                        f'aria-label="{label}, planned"'
+                                    ).classes("workspace-nav-disabled"):
+                                        ui.icon(icon).classes(
+                                            "workspace-nav-icon"
+                                        ).props("aria-hidden=true")
+                                        ui.label(label).classes("workspace-nav-label")
+
+            with ui.element("div").classes("workspace-main"):
+                with ui.element("header").classes("workspace-topbar"):
+                    ui.button(
+                        "Menu",
+                        icon="menu",
+                        on_click=toggle_navigation,
+                    ).props('aria-controls="workspace-sidebar" flat').classes(
+                        "workspace-topbar-button"
+                    )
+                    if selected_id:
+                        ui.label(selected_id).classes("study-area-selector")
+
+                with ui.element("main").classes("workspace-content accessibility-content"):
+                    render_page_heading(
+                        "Accessibility",
+                        "Modeled travel access to mapped healthcare facilities.",
+                    )
+                    if selected_id:
+                        async def run_analysis() -> None:
+                            directory = study_area_directory(selected_id)
+                            summary = await asyncio.to_thread(
+                                run_accessibility,
+                                selected_id,
+                                str(directory),
+                            )
+                            (directory / "accessibility-summary.json").write_text(
+                                json.dumps(summary, indent=2),
+                                encoding="utf-8",
+                            )
+                            ui.navigate.reload()
+
+                        ui.button(
+                            "Run analysis",
+                            icon="route",
+                            on_click=run_analysis,
+                        ).props("no-caps unelevated").classes(
+                            "action-primary-button"
+                        )
+                    summary: dict[str, object] | None = None
+                    if selected_id:
+                        directory = study_area_directory(selected_id)
+                        summary_path = directory / "accessibility-summary.json"
+                        if summary_path.exists():
+                            summary = json.loads(
+                                summary_path.read_text(encoding="utf-8")
+                            )
+
+                    if summary:
+                        coverage_rows = cast(
+                            list[dict[str, object]],
+                            summary["coverage"],
+                        )
+                        threshold_30 = next(
+                            (
+                                row
+                                for row in coverage_rows
+                                if row["threshold_min"] == 30
+                            ),
+                            None,
+                        )
+                        mean_travel_label = "Unavailable"
+                        if (
+                            threshold_30
+                            and threshold_30["weighted_mean_travel_time_s"] is not None
+                        ):
+                            mean_seconds = float(
+                                str(threshold_30["weighted_mean_travel_time_s"])
+                            )
+                            mean_travel_label = f"{mean_seconds / 60:.1f} min"
+                        with ui.element("div").classes("accessibility-kpis"):
+                            for label, value in (
+                                ("Total population", f"{summary['total_valid_population']:,.0f}"),
+                                (
+                                    "Mapped facilities",
+                                    str(summary["selected_mapped_facility_count"]),
+                                ),
+                                (
+                                    "30-minute coverage",
+                                    (
+                                        f"{threshold_30['coverage_percent']:.1f}%"
+                                        if threshold_30
+                                        else "Unavailable"
+                                    ),
+                                ),
+                                (
+                                    "Mean travel time",
+                                    mean_travel_label,
+                                ),
+                            ):
+                                with ui.element("div").classes("accessibility-kpi"):
+                                    ui.label(label).classes("quality-copy")
+                                    ui.label(value).classes("accessibility-kpi-value")
+
+                        with ui.element("div").classes("accessibility-layout"):
+                            if selected_id is None:
+                                raise RuntimeError("Accessibility page has no selected study area")
+                            boundary = gpd.read_file(
+                                study_area_directory(selected_id) / "administrative.geojson"
+                            ).to_crs("EPSG:4326")
+                            center = boundary.geometry.union_all().centroid
+                            map_widget = ui.leaflet(
+                                center=(center.y, center.x),
+                                zoom=8,
+                            ).classes("accessibility-map")
+                            map_widget.run_map_method(
+                                "scrollWheelZoom.disable",
+                            )
+                            facilities = gpd.read_file(
+                                study_area_directory(selected_id) / "facilities.geojson"
+                            ).to_crs("EPSG:4326")
+                            for _, row in facilities.head(100).iterrows():
+                                point = row.geometry.centroid
+                                map_widget.marker(
+                                    latlng=(point.y, point.x),
+                                )
+
+                            with ui.element("section").classes("quality-panel"):
+                                ui.label("Coverage thresholds").classes("quality-heading")
+                                for row in coverage_rows:
+                                    with ui.element("div").classes("quality-row"):
+                                        ui.label(
+                                            f"{row['threshold_min']} minutes"
+                                        ).classes("quality-dataset")
+                                        ui.label(
+                                            f"{row['coverage_percent']:.1f}% covered"
+                                        ).classes("quality-copy")
+                    else:
+                        render_empty_state(
+                            "No accessibility analysis available.",
+                            "The selected study area does not have all required datasets.",
+                        )
 
     @ui.page("/status")
     def technical_status_page() -> None:

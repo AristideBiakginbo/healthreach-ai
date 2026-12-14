@@ -209,6 +209,17 @@ def deduplicate_facilities(frame: gpd.GeoDataFrame) -> gpd.GeoDataFrame:
     return frame.loc[kept_indexes].copy()
 
 
+def parse_osm_oneway(value: object) -> tuple[bool, bool]:
+    """Return (is_oneway, reverse_direction) from a Pyrosm value."""
+
+    if isinstance(value, str):
+        normalized = value.strip().lower()
+        return normalized in {"yes", "true", "1", "-1"}, normalized == "-1"
+    if value == -1:
+        return True, True
+    return bool(value), False
+
+
 def extract_driving_network(
     pbf_path: str | Path,
     boundary: gpd.GeoDataFrame,
@@ -236,10 +247,7 @@ def extract_driving_network(
         target = row.get("v") or row.get("to") or row.get("target")
         if source is None or target is None:
             continue
-        oneway = row.get("oneway", False)
-        if isinstance(oneway, str):
-            oneway = oneway.lower() in {"yes", "true", "1", "-1"}
-        reverse = isinstance(oneway, str) and oneway == "-1"
+        oneway, reverse = parse_osm_oneway(row.get("oneway", False))
         geometry = row.get("geometry")
         if hasattr(geometry, "wkt"):
             geometry = geometry.wkt
