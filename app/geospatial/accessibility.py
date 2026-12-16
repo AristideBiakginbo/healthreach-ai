@@ -156,6 +156,30 @@ def coverage_summary(
         else None
     )
     median = weighted_median(reachable_times, reachable_weights)
+    p25 = weighted_percentile(reachable_times, reachable_weights, 25)
+    p75 = weighted_percentile(reachable_times, reachable_weights, 75)
+    p90 = weighted_percentile(reachable_times, reachable_weights, 90)
+    intervals = (
+        ("0-15", 0, 15 * 60),
+        ("15-30", 15 * 60, 30 * 60),
+        ("30-45", 30 * 60, 45 * 60),
+        ("45-60", 45 * 60, 60 * 60),
+        ("60-90", 60 * 60, 90 * 60),
+        ("90-120", 90 * 60, 120 * 60),
+        ("over-120", 120 * 60, float("inf")),
+    )
+    interval_population = {}
+    for label, lower_s, upper_s in intervals:
+        interval_population[label] = sum(
+            result.population
+            for result in reachable
+            if result.total_travel_time_s is not None
+            and lower_s <= result.total_travel_time_s
+            and (
+                upper_s == float("inf")
+                or result.total_travel_time_s < upper_s
+            )
+        )
     return CoverageSummary(
         threshold_min=threshold_minutes,
         total_valid_population=total_valid_population,
@@ -167,6 +191,10 @@ def coverage_summary(
         coverage_percent=coverage_percent,
         weighted_mean_travel_time_s=mean,
         weighted_median_travel_time_s=median,
+        weighted_p25_travel_time_s=p25,
+        weighted_p75_travel_time_s=p75,
+        weighted_p90_travel_time_s=p90,
+        interval_population=interval_population,
     )
 
 
@@ -179,5 +207,23 @@ def weighted_median(values: list[float], weights: list[float]) -> float | None:
     for value, weight in ordered:
         cumulative += weight
         if cumulative >= total / 2:
+            return value
+    return ordered[-1][0]
+
+
+def weighted_percentile(
+    values: list[float],
+    weights: list[float],
+    percentile: float,
+) -> float | None:
+    if not values:
+        return None
+    ordered = sorted(zip(values, weights, strict=True), key=lambda item: item[0])
+    total = sum(weights)
+    target = total * percentile / 100
+    cumulative = 0.0
+    for value, weight in ordered:
+        cumulative += weight
+        if cumulative >= target:
             return value
     return ordered[-1][0]

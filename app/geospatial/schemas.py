@@ -65,3 +65,7 @@ class CoverageSummary(BaseModel):
     coverage_percent: float
     weighted_mean_travel_time_s: float | None = None
     weighted_median_travel_time_s: float | None = None
+    weighted_p25_travel_time_s: float | None = None
+    weighted_p75_travel_time_s: float | None = None
+    weighted_p90_travel_time_s: float | None = None
+    interval_population: dict[str, float] = Field(default_factory=dict)

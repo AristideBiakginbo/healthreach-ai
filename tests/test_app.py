@@ -50,6 +50,23 @@ def test_accessibility_status_endpoint_validates_study_area() -> None:
     assert response.json()["study_area_id"] == "morocco-azilal"
 
 
+def test_accessibility_api_rejects_invalid_study_area_and_threshold() -> None:
+    with TestClient(app) as client:
+        invalid_area = client.get(
+            "/api/accessibility/status",
+            params={"study_area_id": "../morocco"},
+        )
+        invalid_threshold = client.get(
+            "/api/accessibility/summary",
+            params={
+                "study_area_id": "morocco-azilal",
+                "thresholds": "15,0",
+            },
+        )
+    assert invalid_area.status_code == 422
+    assert invalid_threshold.status_code == 422
+
+
 def test_settings_load_environment_values(monkeypatch) -> None:
     monkeypatch.setenv("APP_NAME", "Test HealthReach")
     monkeypatch.setenv("APP_ENVIRONMENT", "test")

@@ -631,12 +631,43 @@ def register_pages() -> None:
                         "Modeled travel access to mapped healthcare facilities.",
                     )
                     if selected_id:
+                        threshold_select = ui.select(
+                            options=[15, 30, 45, 60, 90, 120],
+                            value=30,
+                            label="Coverage threshold (minutes)",
+                        ).props("dense outlined")
+                        facility_filter = ui.select(
+                            options={
+                                "": "All mapped types",
+                                "hospital": "Hospital",
+                                "clinic": "Clinic",
+                                "doctor": "Doctor",
+                            },
+                            value="",
+                            label="Facility type",
+                        ).props("dense outlined")
+
                         async def run_analysis() -> None:
                             directory = study_area_directory(selected_id)
+                            threshold_tuple = tuple(sorted({
+                                int(threshold_select.value),
+                                15,
+                                30,
+                                45,
+                                60,
+                                90,
+                                120,
+                            }))
                             summary = await asyncio.to_thread(
                                 run_accessibility,
                                 selected_id,
                                 str(directory),
+                                threshold_tuple,
+                                (
+                                    (str(facility_filter.value),)
+                                    if facility_filter.value
+                                    else ()
+                                ),
                             )
                             (directory / "accessibility-summary.json").write_text(
                                 json.dumps(summary, indent=2),

@@ -1,6 +1,7 @@
 """Read-only study-area and data-engineering API."""
 
 import json
+import re
 from pathlib import Path
 
 from fastapi import APIRouter, HTTPException, Query
@@ -12,6 +13,14 @@ from app.data_engineering.storage import study_area_directory
 from app.geospatial.service import run_accessibility
 
 router = APIRouter(prefix="/api", tags=["data"])
+
+STUDY_AREA_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,119}$")
+
+
+def validate_study_area_id(study_area_id: str) -> str:
+    if not STUDY_AREA_PATTERN.fullmatch(study_area_id):
+        raise HTTPException(status_code=422, detail="invalid study_area_id")
+    return study_area_id
 
 
 class DataStatus(BaseModel):
@@ -86,8 +95,7 @@ def get_data_quality(
 def get_accessibility_status(
     study_area_id: str = Query(..., min_length=1, max_length=120),
 ) -> AccessibilityStatus:
-    if "/" in study_area_id or "\\" in study_area_id or ".." in study_area_id:
-        raise HTTPException(status_code=422, detail="invalid study_area_id")
+    validate_study_area_id(study_area_id)
     directory = study_area_directory(study_area_id)
     required = (
         "administrative.geojson",
@@ -112,14 +120,40 @@ def get_accessibility_status(
 @router.get("/accessibility/summary")
 def get_accessibility_summary(
     study_area_id: str = Query(..., min_length=1, max_length=120),
+    thresholds: str = Query(default="15,30,45,60,90,120", max_length=120),
+    facility_types: str | None = Query(default=None, max_length=300),
+    maximum_population_snap_m: float = Query(default=5000, ge=0, le=100000),
+    maximum_facility_snap_m: float = Query(default=5000, ge=0, le=100000),
+    connector_speed_mps: float = Query(default=1.4, gt=0, le=100),
 ) -> dict[str, object]:
-    if "/" in study_area_id or "\\" in study_area_id or ".." in study_area_id:
-        raise HTTPException(status_code=422, detail="invalid study_area_id")
+    validate_study_area_id(study_area_id)
+    try:
+        threshold_tuple = tuple(
+            int(value.strip())
+            for value in thresholds.split(",")
+            if value.strip()
+        )
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail="invalid thresholds") from error
+    if not threshold_tuple or len(set(threshold_tuple)) != len(threshold_tuple):
+        raise HTTPException(status_code=422, detail="thresholds must be unique positive values")
+    if any(threshold <= 0 or threshold > 1440 for threshold in threshold_tuple):
+        raise HTTPException(status_code=422, detail="invalid threshold range")
+    facility_tuple = tuple(
+        value.strip()
+        for value in (facility_types or "").split(",")
+        if value.strip()
+    )
     directory = study_area_directory(study_area_id)
     try:
         return run_accessibility(
             study_area_id,
             str(directory),
+            threshold_tuple,
+            facility_tuple,
+            maximum_population_snap_m,
+            maximum_facility_snap_m,
+            connector_speed_mps,
         )
     except (FileNotFoundError, ValueError, RuntimeError) as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
@@ -128,15 +162,27 @@ def get_accessibility_summary(
 @router.get("/accessibility/results")
 def get_accessibility_results(
     study_area_id: str = Query(..., min_length=1, max_length=120),
+    thresholds: str = Query(default="15,30,45,60,90,120", max_length=120),
+    facility_types: str | None = Query(default=None, max_length=300),
 ) -> dict[str, object]:
-    return get_accessibility_summary(study_area_id)
+    return get_accessibility_summary(
+        study_area_id,
+        thresholds,
+        facility_types,
+    )
 
 
 @router.get("/accessibility/coverage")
 def get_accessibility_coverage(
     study_area_id: str = Query(..., min_length=1, max_length=120),
+    thresholds: str = Query(default="15,30,45,60,90,120", max_length=120),
+    facility_types: str | None = Query(default=None, max_length=300),
 ) -> dict[str, object]:
-    summary = get_accessibility_summary(study_area_id)
+    summary = get_accessibility_summary(
+        study_area_id,
+        thresholds,
+        facility_types,
+    )
     return {
         "study_area_id": study_area_id,
         "coverage": summary["coverage"],

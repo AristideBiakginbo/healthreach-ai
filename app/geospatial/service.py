@@ -1,20 +1,45 @@
 """Study-area accessibility orchestration."""
 
+import hashlib
 from functools import lru_cache
 from pathlib import Path
 from time import perf_counter
+from typing import cast
 
 import geopandas as gpd
 from pyproj import Transformer
 
+from app.data_engineering.catalog import list_study_areas
 from app.geospatial.accessibility import compute_accessibility, coverage_summary
 from app.geospatial.network import apply_travel_times, load_graph
 from app.geospatial.population import raster_to_population_cells
-from app.geospatial.schemas import AccessibilityResult, ReachabilityStatus
+from app.geospatial.schemas import (
+    AccessibilityResult,
+    PopulationDemandCell,
+    ReachabilityStatus,
+)
 from app.geospatial.snapping import snap_points
 
 
-@lru_cache(maxsize=8)
+def dataset_fingerprint(directory: str | Path) -> str:
+    """Hash required source datasets so cached analyses invalidate safely."""
+
+    digest = hashlib.sha256()
+    base = Path(directory)
+    for name in (
+        "administrative.geojson",
+        "population.tif",
+        "population.geojson",
+        "facilities.geojson",
+        "roads.graphml",
+    ):
+        path = base / name
+        if path.is_file():
+            digest.update(name.encode("utf-8"))
+            digest.update(path.read_bytes())
+    return digest.hexdigest()
+
+
 def run_accessibility(
     study_area_id: str,
     study_area_directory: str | Path,
@@ -23,6 +48,61 @@ def run_accessibility(
     maximum_population_snap_m: float = 5000.0,
     maximum_facility_snap_m: float = 5000.0,
     connector_speed_mps: float = 1.4,
+) -> dict[str, object]:
+    """Run analysis with bounded caching and threshold-independent reuse."""
+
+    fingerprint = dataset_fingerprint(study_area_directory)
+    core = _run_accessibility_cached(
+        study_area_id,
+        str(study_area_directory),
+        facility_types,
+        maximum_population_snap_m,
+        maximum_facility_snap_m,
+        connector_speed_mps,
+        fingerprint,
+    )
+    summary = dict(core)
+    results = summary.pop("_accessibility_results")
+    assert isinstance(results, list)
+
+    total_valid_population = cast(float, summary["total_valid_population"])
+    unsnapped_population = cast(float, summary["unsnapped_population"])
+    coverage = [
+        coverage_summary(
+            results,
+            total_valid_population,
+            threshold,
+            unsnapped_population,
+        ).model_dump(mode="json")
+        for threshold in threshold_minutes
+    ]
+    summary["coverage"] = coverage
+
+    reachable_times = [
+        float(result.total_travel_time_s)
+        for result in results
+        if isinstance(result, AccessibilityResult)
+        and result.total_travel_time_s is not None
+        and result.reachability_status == ReachabilityStatus.REACHABLE
+    ]
+    summary["weighted_travel_time_seconds"] = {
+        "sample_count": len(reachable_times),
+        "minimum_seconds": min(reachable_times) if reachable_times else None,
+        "maximum_seconds": max(reachable_times) if reachable_times else None,
+    }
+    summary["dataset_fingerprint"] = fingerprint
+    return summary
+
+
+@lru_cache(maxsize=8)
+def _run_accessibility_cached(
+    study_area_id: str,
+    study_area_directory: str,
+    facility_types: tuple[str, ...],
+    maximum_population_snap_m: float,
+    maximum_facility_snap_m: float,
+    connector_speed_mps: float,
+    fingerprint: str,
 ) -> dict[str, object]:
     """Run a bounded, reversible accessibility analysis."""
 
@@ -39,12 +119,50 @@ def run_accessibility(
     timing["graph_load_s"] = perf_counter() - graph_started
 
     population_started = perf_counter()
-    cells, excluded_population = raster_to_population_cells(
-        population_path,
-        study_area_id,
-        boundary_path,
-        2025,
-    )
+    if population_path.is_file():
+        study_area = next(
+            (
+                item
+                for item in list_study_areas()
+                if item.study_area_id == study_area_id
+            ),
+            None,
+        )
+        reference_year = (
+            study_area.population_reference_year
+            if study_area is not None
+            and study_area.population_reference_year is not None
+            else 0
+        )
+        cells, excluded_population = raster_to_population_cells(
+            population_path,
+            study_area_id,
+            boundary_path,
+            reference_year,
+        )
+    else:
+        population_csv = directory / "population.geojson"
+        if not population_csv.is_file():
+            raise FileNotFoundError("No population raster or population GeoJSON found")
+        population_frame = gpd.read_file(population_csv).to_crs("EPSG:4326")
+        cells = []
+        for index, row in population_frame.iterrows():
+            population = float(row["population"])
+            if population <= 0:
+                continue
+            point = row.geometry
+            if point is None or point.is_empty:
+                continue
+            cells.append(PopulationDemandCell(
+                cell_id=str(row.get("cell_id", f"{study_area_id}-pop-{index}")),
+                study_area_id=study_area_id,
+                population=population,
+                longitude=float(point.x),
+                latitude=float(point.y),
+                reference_year=int(row.get("reference_year", 2026)),
+                geometry_wkt=point.wkt,
+            ))
+        excluded_population = 0.0
     timing["population_preprocess_s"] = perf_counter() - population_started
 
     facilities = gpd.read_file(facilities_path).to_crs("EPSG:4326")
@@ -156,15 +274,6 @@ def run_accessibility(
     total_valid_population = sum(population_populations.values())
     timing["routing_s"] = perf_counter() - routing_started
 
-    coverage = [
-        coverage_summary(
-            results,
-            total_valid_population,
-            threshold,
-            unsnapped_population,
-        ).model_dump(mode="json")
-        for threshold in threshold_minutes
-    ]
     timing["total_s"] = perf_counter() - started
 
     reachable_times = [
@@ -186,7 +295,7 @@ def run_accessibility(
         "unsnapped_population": unsnapped_population,
         "selected_mapped_facility_count": len(facility_nodes),
         "snapped_facility_count": len(facility_nodes),
-        "coverage": coverage,
+        "coverage": [],
         "reachability_counts": {
             status.value: sum(
                 1
@@ -214,4 +323,5 @@ def run_accessibility(
             "Connector costs are modeling assumptions.",
             "Network times do not establish actual service availability.",
         ),
+        "_accessibility_results": results,
     }

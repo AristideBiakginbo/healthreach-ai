@@ -51,6 +51,10 @@ road travel-time weights, reversed-graph Dijkstra, coverage metrics, caching,
 and a reusable accessibility service. It consumes validated study-area datasets
 and does not hardcode a country or territory.
 
+The accessibility service caches threshold-independent routing results and
+invalidates them with source dataset fingerprints. Analytic results remain
+separate from UI rendering and are reusable by the API.
+
 ## Global-first study areas
 
 `app/domain/study_area.py` defines a reusable `StudyArea` configuration with:

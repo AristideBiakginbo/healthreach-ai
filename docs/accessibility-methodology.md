@@ -69,6 +69,18 @@ not universal clinical standards.
 
 Unreachable and unsnapped population remain in the denominator.
 
+When reachable cells are reported, results include population-weighted mean,
+median, 25th, 75th, and 90th percentile travel time. Coverage is also grouped
+into 0-15, 15-30, 30-45, 45-60, 60-90, 90-120, and over-120 minute intervals.
+
+## Caching and invalidation
+
+The service uses a bounded in-memory cache for threshold-independent routing.
+The cache key includes source dataset fingerprints, facility filtering,
+snapping settings, connector speed, and the study-area identifier. Threshold
+changes reuse computed travel-time results. Modified source files invalidate
+the matching cached analysis.
+
 ## Current Azilal run
 
 Measured and persisted values include:

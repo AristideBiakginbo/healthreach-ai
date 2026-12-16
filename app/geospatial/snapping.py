@@ -24,10 +24,35 @@ def snap_points(
     maximum_distance_m: float,
     source_type: Literal["population", "facility"],
 ) -> tuple[list[SnappingRecord], dict[str, str]]:
+    if not nodes:
+        no_node_records = [
+            SnappingRecord(
+                source_id=source_id,
+                source_type=source_type,
+                longitude=longitude,
+                latitude=latitude,
+                road_node=None,
+                snapping_distance_m=None,
+                status="no_node",
+            )
+            for source_id, longitude, latitude in points
+        ]
+        return no_node_records, {}
     tree, node_ids, _ = build_node_tree(nodes)
     records: list[SnappingRecord] = []
     mapping: dict[str, str] = {}
     for source_id, longitude, latitude in points:
+        if not np.isfinite(longitude) or not np.isfinite(latitude):
+            records.append(SnappingRecord(
+                source_id=source_id,
+                source_type=source_type,
+                longitude=longitude,
+                latitude=latitude,
+                road_node=None,
+                snapping_distance_m=None,
+                status="invalid",
+            ))
+            continue
         distances, indexes = tree.query(np.array([longitude, latitude]), k=1)
         distance_m = float(distances)
         node_id = node_ids[int(indexes)]

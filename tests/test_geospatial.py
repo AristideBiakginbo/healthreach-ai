@@ -164,3 +164,32 @@ def test_population_raster_nodata_and_conservation(tmp_path: Path) -> None:
     )
     assert sum(cell.population for cell in cells) == 60.0
     assert excluded == 0.0
+
+
+def test_weighted_percentiles_and_intervals() -> None:
+    graph = nx.MultiDiGraph()
+    graph.add_edge("B", "A", length_m=100.0, road_type="primary", speed_kmh=50)
+    weighted = apply_travel_times(graph)
+    results = compute_accessibility(
+        weighted,
+        {"pop-1": "B"},
+        {"facility-1": "A"},
+        {"pop-1": 100.0},
+        {"pop-1": 0.0},
+        {"facility-1": 0.0},
+    )
+    summary = coverage_summary(results, 100.0, 30, 0.0)
+    assert summary.weighted_p25_travel_time_s is not None
+    assert summary.weighted_p90_travel_time_s is not None
+    assert sum(summary.interval_population.values()) == 100.0
+
+
+def test_invalid_snapping_geometry_is_distinguished() -> None:
+    records, mapping = snap_points(
+        [("pop-invalid", float("nan"), 100.0)],
+        {"node-1": (100.0, 100.0)},
+        maximum_distance_m=500.0,
+        source_type="population",
+    )
+    assert mapping == {}
+    assert records[0].status == "invalid"
