@@ -589,7 +589,114 @@ def apply_theme() -> None:
             border: 1px solid var(--hr-border);
             border-radius: var(--hr-radius-md);
           }
-          @media (max-width: 760px) {
+          .priority-content { max-width: 1440px; }
+          .priority-controls {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: flex-end;
+            gap: 12px;
+            margin: 0 0 16px;
+          }
+          .priority-threshold { min-width: 190px; }
+          .priority-kpis {
+            display: grid;
+            grid-template-columns: repeat(4, minmax(0, 1fr));
+            gap: 8px;
+            margin-bottom: 12px;
+          }
+          .priority-kpi, .priority-map-panel, .priority-components-panel,
+          .priority-sensitivity-panel, .priority-notice {
+            min-width: 0;
+            padding: 14px;
+            border: 1px solid var(--hr-border);
+            border-radius: var(--hr-radius-md);
+            background: var(--hr-surface);
+          }
+          .priority-kpi-value {
+            margin-top: 4px;
+            color: var(--hr-deep-teal);
+            font-size: 24px;
+            font-weight: 650;
+            line-height: 1.15;
+            font-variant-numeric: tabular-nums;
+            overflow-wrap: anywhere;
+          }
+          .priority-kpi-note {
+            margin-top: 5px;
+            color: var(--hr-secondary);
+            font-size: 11px;
+            line-height: 1.4;
+          }
+          .priority-workspace {
+            display: grid;
+            grid-template-columns: minmax(0, 1.8fr) minmax(260px, 0.8fr);
+            align-items: start;
+            gap: 12px;
+          }
+          .priority-map-panel { grid-row: span 2; }
+          .priority-map {
+            width: 100%;
+            height: 540px;
+            margin-top: 10px;
+            border: 1px solid var(--hr-border);
+            border-radius: var(--hr-radius-md);
+          }
+          .priority-legend {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 4px 12px;
+            margin-top: 10px;
+          }
+          .priority-legend-item {
+            align-items: center;
+            gap: 5px;
+          }
+          .priority-legend-swatch {
+            width: 11px;
+            height: 11px;
+            border: 1px solid rgba(15, 23, 42, 0.16);
+            border-radius: 2px;
+          }
+          .priority-component-row, .priority-quality-row {
+            display: flex;
+            justify-content: space-between;
+            gap: 12px;
+            padding: 9px 0;
+            border-bottom: 1px solid var(--hr-border);
+          }
+          .priority-component-label {
+            color: var(--hr-text);
+            font-size: 12px;
+          }
+          .priority-component-value, .priority-quality-value {
+            color: var(--hr-text);
+            font-size: 12px;
+            font-variant-numeric: tabular-nums;
+            text-align: right;
+          }
+          .priority-reconciliation, .priority-notice-copy {
+            margin-top: 10px;
+            color: var(--hr-secondary);
+            font-size: 12px;
+          }
+          .priority-sensitivity-panel { margin-top: 12px; }
+          .priority-chart { width: 100%; height: 290px; }
+          .priority-detail-grid {
+            display: grid;
+            grid-template-columns: repeat(2, minmax(0, 1fr));
+            align-items: start;
+            gap: 12px;
+            margin-top: 12px;
+          }
+          .priority-quality-panel, .priority-method-panel { min-width: 0; }
+          .priority-method-copy {
+            display: block;
+            padding: 8px 12px;
+            border-bottom: 1px solid var(--hr-border);
+            color: var(--hr-secondary);
+            font-size: 12px;
+          }
+          @media (max-width: 900px) {
             .public-header-inner, .landing-main, .public-footer-inner,
             .diagnostics-main, .diagnostics-header-inner {
               width: min(100% - 32px, 620px);
@@ -653,6 +760,21 @@ def apply_theme() -> None:
             .accessibility-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
             .accessibility-layout { grid-template-columns: 1fr; }
             .accessibility-map { height: 360px; }
+            .priority-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+            .priority-workspace, .priority-detail-grid { grid-template-columns: 1fr; }
+            .priority-map-panel { grid-row: auto; }
+            .priority-map { height: 430px; }
+            .priority-chart { height: 270px; }
+          }
+          @media (max-width: 420px) {
+            .priority-kpis { grid-template-columns: 1fr; }
+            .priority-map { height: 360px; }
+            .priority-component-row, .priority-quality-row {
+              align-items: flex-start;
+              flex-direction: column;
+              gap: 3px;
+            }
+            .priority-component-value, .priority-quality-value { text-align: left; }
           }
           @media (prefers-reduced-motion: reduce) {
             *, *::before, *::after {

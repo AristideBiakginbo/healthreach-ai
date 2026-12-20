@@ -34,7 +34,7 @@ class PopulationDemandCell(BaseModel):
     population: float = Field(ge=0)
     longitude: float
     latitude: float
-    reference_year: int
+    reference_year: int | None = None
     geometry_wkt: str
 
 

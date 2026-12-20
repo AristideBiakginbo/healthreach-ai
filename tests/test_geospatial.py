@@ -166,6 +166,46 @@ def test_population_raster_nodata_and_conservation(tmp_path: Path) -> None:
     assert excluded == 0.0
 
 
+def test_projected_population_raster_transforms_to_wgs84(tmp_path: Path) -> None:
+    raster_path = tmp_path / "projected-population.tif"
+    boundary_path = tmp_path / "boundary.geojson"
+    values = np.array([[10.0, 20.0], [30.0, 40.0]], dtype=np.float32)
+    with rasterio.open(
+        raster_path,
+        "w",
+        driver="GTiff",
+        height=2,
+        width=2,
+        count=1,
+        dtype="float32",
+        crs="EPSG:32631",
+        transform=from_origin(500000, 1002000, 1000, 1000),
+        nodata=-99999.0,
+    ) as raster:
+        raster.write(values, 1)
+    projected_boundary = gpd.GeoSeries(
+        [box(500000, 1000000, 502000, 1002000)],
+        crs="EPSG:32631",
+    ).to_crs("EPSG:4326")
+    gpd.GeoDataFrame(
+        geometry=projected_boundary,
+        crs="EPSG:4326",
+    ).to_file(boundary_path, driver="GeoJSON")
+
+    cells, excluded = raster_to_population_cells(
+        raster_path,
+        "projected-area",
+        boundary_path,
+        2025,
+    )
+
+    assert len(cells) == 4
+    assert sum(cell.population for cell in cells) == 100
+    assert excluded == 0
+    assert all(-180 <= cell.longitude <= 180 for cell in cells)
+    assert all(-90 <= cell.latitude <= 90 for cell in cells)
+
+
 def test_weighted_percentiles_and_intervals() -> None:
     graph = nx.MultiDiGraph()
     graph.add_edge("B", "A", length_m=100.0, road_type="primary", speed_kmh=50)

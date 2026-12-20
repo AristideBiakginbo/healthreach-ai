@@ -14,23 +14,30 @@ The application currently provides:
 - A public landing page and an empty, responsive planning workspace.
 - A FastAPI `GET /api/health` liveness endpoint.
 - A separate technical diagnostics page at `/status`.
-- A reusable `StudyArea` configuration model with no operational areas or data.
+- A reusable `StudyArea` configuration model and study-area-isolated dataset
+  catalog.
+- Modeled accessibility and cell-level access-priority screening for study
+  areas with persisted analysis outputs.
 
-No country or region is currently represented as operational. The study-area
-model is a configuration contract, not evidence that any geography or dataset
-has been validated. Data ingestion, geographic accessibility analysis,
-health-equity measures, optimization, simulation, AI planning, impact
-evaluation, authentication, and clinical workflows are **not implemented**.
+The Azilal pilot has cataloged boundary, population, mapped facility, and road
+inputs. Its outputs are modeled planning estimates; they do not prove actual
+service availability, capacity, affordability, or clinical suitability. Phase
+4 presents the population not demonstrated within a selected modeled threshold.
+It is not a weighted health-equity index, clinical risk, or proof of lack of
+healthcare access. Administrative comparisons are unavailable when only the
+study-area boundary polygon is present.
+
 An offline synthetic pipeline is implemented for testing. It creates clearly
 fictional administrative, population, facility, settlement, and road datasets
-under a dedicated study-area namespace. The synthetic pipeline does not create
-real-world coverage or access estimates.
+under a dedicated study-area namespace. Synthetic outputs remain separate from
+real study-area outputs and are not real-world coverage estimates.
 
 The `/data` Data Explorer shows the persisted catalog and quality reports for
 actual pipeline outputs. It also supports importing local CSV or GeoJSON data.
 Imported data remains unvalidated until explicitly checked. Read-only API
 endpoints expose `/api/study-areas`, `/api/data/catalog`, `/api/data/status`,
-and `/api/data/quality`.
+`/api/data/quality`, and `/api/equity/status`, `/summary`, `/results`, and
+`/sensitivity`.
 
 ## Global-first architecture
 
@@ -86,9 +93,28 @@ python scripts/run_accessibility.py `
 
 The result is written below
 `data/processed/morocco-azilal/accessibility-summary.json`.
+Cell-level results are stored as GeoParquet in
+`data/processed/morocco-azilal/accessibility-cells.parquet`, with checksums and
+analysis assumptions in `accessibility-analysis.json`.
 The `/accessibility` workspace and
 `/api/accessibility/summary` endpoint expose the same service results.
 These are planning estimates, not claims of real healthcare availability.
+
+## Phase 4 priority screening
+
+Run the accessibility command above to create the reusable cell-level
+GeoParquet and analysis metadata. Open `/priority` for the six-threshold
+population-raster-cell screen. The score is `100 - modeled coverage percent`;
+its label is “Population not demonstrated within modeled threshold.” The
+Azilal boundary contains one administrative polygon, so the page does not
+present administrative-area rankings or ranking robustness statistics.
+Population nodata, observed zero, invalid inputs, and unavailable results are
+reported distinctly; nodata is not interpreted as zero population.
+Raster coordinates use the source CRS and persisted footprints are WGS84.
+Intersecting raster cells retain their source population values without
+fractional area weighting; validate that boundary-cell allocation assumption
+for each raster. GeoJSON demand features outside the study boundary are
+excluded and reported in data-quality metadata.
 
 Open <http://127.0.0.1:8080>. The API liveness response is available at
 <http://127.0.0.1:8080/api/health>; the planning workspace is at

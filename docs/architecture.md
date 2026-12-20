@@ -16,6 +16,12 @@ app/
     schemas.py            Typed API response
   domain/
     study_area.py         Country-independent study area configuration
+  equity/
+    schemas.py            Status and population-component contracts
+    indicators.py         Access-priority and sensitivity calculations
+    service.py            Study-area-scoped persisted-result access
+  api/
+    equity.py             Equity screening endpoints
   ui/
     copy.py               Shared product identity and navigation copy
     pages.py              Landing, empty workspace, and diagnostics
@@ -54,6 +60,26 @@ and does not hardcode a country or territory.
 The accessibility service caches threshold-independent routing results and
 invalidates them with source dataset fingerprints. Analytic results remain
 separate from UI rendering and are reusable by the API.
+
+Accessibility runs persist cell geometries and modeled results in a
+study-area-scoped GeoParquet file. A compact analysis metadata JSON records
+checksums, parameters, timestamps, data classification, and quality counts;
+the established summary JSON response remains available.
+
+## Phase 4 equity and priority screening
+
+`app/equity/` derives a transparent access-priority screening measure from
+persisted population-raster-cell results. It does not create a weighted
+multi-indicator equity index. The selected threshold coverage and its
+complement are calculated from eligible modeled population, with four
+mutually-exclusive components retained in count and percent form.
+
+The current Azilal administrative boundary contains one polygon. The initial
+screen therefore presents raster-cell results and explicitly reports
+administrative comparisons as unavailable. Future aggregation may consume
+comparable administrative or custom polygons, but must validate their
+provenance, spatial coverage, and population completeness before reporting
+between-area rankings.
 
 ## Global-first study areas
 

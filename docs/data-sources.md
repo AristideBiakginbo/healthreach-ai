@@ -2,9 +2,15 @@
 
 ## Current state
 
-No real or synthetic population, health-facility, travel, or geographic
-datasets are bundled, imported, or queried. There are no validated study
-areas, accessibility analyses, community estimates, or measured impacts.
+The bounded Azilal pilot has cataloged boundary, WorldPop population, OSM
+facility, and OSM road-network inputs. The synthetic pipeline is also available
+for tests in a separate study-area namespace. Provider availability and
+validation apply only to the specific recorded product and study area; they do
+not imply comprehensive or equivalent coverage elsewhere.
+
+The modeled accessibility and cell-level priority outputs are transformations
+of these sources, not additional observations. They do not establish that a
+mapped facility is operational, has capacity, or is clinically appropriate.
 
 ## Candidate international providers
 
@@ -87,11 +93,40 @@ create or infer new healthcare records. Population values remain modeled,
 facility records remain community-mapped observations, and road speeds are
 either parsed from `maxspeed` or estimated from a documented road profile.
 
-The geoBoundaries ADM1 attempt for Morocco was not successful in the current
-environment: the endpoint returned HTTP 404 for the bounded request. No
-Morocco or Azilal dataset was downloaded or validated. No WorldPop or OSM
-country dataset was downloaded. The synthetic pipeline is the only executed
-dataset workflow.
+The accessibility summary is persisted as JSON. Cell-level geometry and route
+results are persisted as GeoParquet below the study-area processed directory.
+The associated analysis metadata records source checksums, analysis
+parameters, creation time, data classification, population raster quality
+counts, and the selected mapped facility count. Generated outputs are local
+processed artifacts and are not committed as large raw data.
+
+## Phase 4 priority screening provenance
+
+Priority screening reads the persisted cell-level accessibility outputs and
+the analysis metadata. It does not add demographic vulnerability indicators,
+facility capacity, or a weighted composite index. The access-priority score is
+the complement of modeled population coverage at the selected threshold.
+Reachable-beyond-threshold, network-unreachable, and unsnapped population
+remain separate from the within-threshold component.
+
+The Azilal administrative GeoJSON contains one polygon. It is suitable as the
+study-area outline, not for administrative subarea comparisons. Current
+priority visualization is explicitly raster-cell screening. Administrative
+ranking statistics remain unavailable until comparable subarea boundary data
+and complete, validated population aggregation are supplied.
+
+For the current population raster, nodata pixels are reported separately from
+valid zero-population pixels. Nodata is never interpreted as an observed zero.
+Raster nodata counts describe the source raster extent and are not by
+themselves a measure of missing population inside the study-area boundary.
+Raster cell coordinates are read using the declared raster CRS, and cell
+footprints are transformed to WGS84 for persisted screening. Intersecting
+source cells retain their full population value; the displayed clipped
+footprint is not used to fractionally reallocate population. Confirm that
+allocation is appropriate for each source raster, especially when it is not
+already masked to the study boundary. Population GeoJSON features outside the
+study boundary are excluded and their population is recorded in quality
+metadata rather than added to eligible demand.
 
 Availability, definitions, licensing, resolution, currency, and geographic
 coverage vary by product and country. Do not infer that a provider covers a
