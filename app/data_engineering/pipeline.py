@@ -54,7 +54,7 @@ def run_synthetic_pipeline(
         projected_crs=projected_crs_from_bounds(139.60, 35.60, 139.80, 35.80),
         population_reference_year=2026,
         travel_mode="driving",
-        accessibility_thresholds_minutes=(15, 30),
+        accessibility_thresholds_minutes=(15, 30, 45, 60, 90, 120),
         timezone="UTC",
         currency="JPY",
         data_availability=DataAvailability.DATA_AVAILABLE,
@@ -151,6 +151,7 @@ def run_synthetic_pipeline(
     )
 
     graph = nx.MultiDiGraph()
+    graph.graph["crs"] = "EPSG:4326"
     grid_nodes: dict[tuple[int, int], str] = {}
     for row in range(5):
         for column in range(5):

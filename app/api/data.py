@@ -8,7 +8,7 @@ from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel
 
 from app.data_engineering.catalog import list_catalog, list_study_areas
-from app.data_engineering.schemas import DatasetCatalogRecord
+from app.data_engineering.schemas import DataClassification, DatasetCatalogRecord
 from app.data_engineering.storage import study_area_directory
 from app.geospatial.service import run_accessibility
 
@@ -24,12 +24,14 @@ def validate_study_area_id(study_area_id: str) -> str:
 
 
 class DataStatus(BaseModel):
-    """Study-area-scoped data status summary."""
+    """Study-area-scoped catalog counts, not operational readiness."""
 
     study_area_id: str | None = None
     study_area_count: int
     dataset_count: int
     validated_dataset_count: int
+    real_dataset_count: int
+    synthetic_dataset_count: int
 
 
 class AccessibilityStatus(BaseModel):
@@ -61,7 +63,7 @@ def get_data_catalog(
 def get_data_status(
     study_area_id: str | None = Query(default=None, max_length=120),
 ) -> DataStatus:
-    """Return counts only; no record means operational readiness is zero."""
+    """Return study-area and catalog counts without asserting service readiness."""
 
     study_areas = list_study_areas()
     catalog = list_catalog(study_area_id)
@@ -70,7 +72,14 @@ def get_data_status(
         study_area_count=len(study_areas),
         dataset_count=len(catalog),
         validated_dataset_count=sum(
-            record.validation_status == "validated"
+            record.validation_status == "validated" for record in catalog
+        ),
+        real_dataset_count=sum(
+            record.classification == DataClassification.REAL
+            for record in catalog
+        ),
+        synthetic_dataset_count=sum(
+            record.classification == DataClassification.SYNTHETIC
             for record in catalog
         ),
     )
@@ -120,7 +129,7 @@ def get_accessibility_status(
 @router.get("/accessibility/summary")
 def get_accessibility_summary(
     study_area_id: str = Query(..., min_length=1, max_length=120),
-    thresholds: str = Query(default="15,30,45,60,90,120", max_length=120),
+    thresholds: str | None = Query(default=None, max_length=120),
     facility_types: str | None = Query(default=None, max_length=300),
     maximum_population_snap_m: float = Query(default=5000, ge=0, le=100000),
     maximum_facility_snap_m: float = Query(default=5000, ge=0, le=100000),
@@ -128,17 +137,25 @@ def get_accessibility_summary(
 ) -> dict[str, object]:
     validate_study_area_id(study_area_id)
     try:
-        threshold_tuple = tuple(
-            int(value.strip())
-            for value in thresholds.split(",")
-            if value.strip()
+        threshold_tuple = (
+            None
+            if thresholds is None
+            else tuple(
+                int(value.strip())
+                for value in thresholds.split(",")
+                if value.strip()
+            )
         )
     except ValueError as error:
         raise HTTPException(status_code=422, detail="invalid thresholds") from error
-    if not threshold_tuple or len(set(threshold_tuple)) != len(threshold_tuple):
-        raise HTTPException(status_code=422, detail="thresholds must be unique positive values")
-    if any(threshold <= 0 or threshold > 1440 for threshold in threshold_tuple):
-        raise HTTPException(status_code=422, detail="invalid threshold range")
+    if threshold_tuple is not None:
+        if not threshold_tuple or len(set(threshold_tuple)) != len(threshold_tuple):
+            raise HTTPException(
+                status_code=422,
+                detail="thresholds must be unique positive values",
+            )
+        if any(threshold <= 0 or threshold > 1440 for threshold in threshold_tuple):
+            raise HTTPException(status_code=422, detail="invalid threshold range")
     facility_tuple = tuple(
         value.strip()
         for value in (facility_types or "").split(",")
@@ -162,7 +179,7 @@ def get_accessibility_summary(
 @router.get("/accessibility/results")
 def get_accessibility_results(
     study_area_id: str = Query(..., min_length=1, max_length=120),
-    thresholds: str = Query(default="15,30,45,60,90,120", max_length=120),
+    thresholds: str | None = Query(default=None, max_length=120),
     facility_types: str | None = Query(default=None, max_length=300),
 ) -> dict[str, object]:
     return get_accessibility_summary(
@@ -175,7 +192,7 @@ def get_accessibility_results(
 @router.get("/accessibility/coverage")
 def get_accessibility_coverage(
     study_area_id: str = Query(..., min_length=1, max_length=120),
-    thresholds: str = Query(default="15,30,45,60,90,120", max_length=120),
+    thresholds: str | None = Query(default=None, max_length=120),
     facility_types: str | None = Query(default=None, max_length=300),
 ) -> dict[str, object]:
     summary = get_accessibility_summary(

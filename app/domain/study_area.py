@@ -23,6 +23,7 @@ ISO4217CurrencyCode = Annotated[
     StringConstraints(pattern=r"^[A-Z]{3}$", strip_whitespace=True, to_upper=True),
 ]
 PositiveMinutes = Annotated[int, Field(gt=0)]
+PositiveRoadSpeedKmh = Annotated[float, Field(gt=0, le=200, allow_inf_nan=False)]
 
 
 class DataAvailability(StrEnum):
@@ -69,6 +70,8 @@ class StudyArea(BaseModel):
     dataset_references: tuple[str, ...] = ()
     travel_mode: str | None = None
     accessibility_thresholds_minutes: tuple[PositiveMinutes, ...] = ()
+    road_speed_profile_kmh: dict[str, PositiveRoadSpeedKmh] = Field(default_factory=dict)
+    accessibility_facility_categories: tuple[str, ...] = ()
     timezone: str | None = None
     currency: ISO4217CurrencyCode | None = None
     data_availability: DataAvailability = DataAvailability.NOT_ASSESSED
@@ -79,6 +82,47 @@ class StudyArea(BaseModel):
         if isinstance(value, str):
             return value.strip().upper()
         return value
+
+    @field_validator("accessibility_thresholds_minutes")
+    @classmethod
+    def thresholds_must_be_unique(
+        cls,
+        value: tuple[int, ...],
+    ) -> tuple[int, ...]:
+        if len(set(value)) != len(value):
+            raise ValueError("accessibility thresholds must be unique")
+        return value
+
+    @field_validator("road_speed_profile_kmh", mode="before")
+    @classmethod
+    def normalize_road_speed_profile(cls, value: object) -> object:
+        if not isinstance(value, dict):
+            return value
+        normalized: dict[str, object] = {}
+        for road_type, speed in value.items():
+            if not isinstance(road_type, str) or not road_type.strip():
+                raise ValueError("road speed profile keys must be nonempty road categories")
+            key = road_type.strip()
+            if key in normalized:
+                raise ValueError("road speed profile contains duplicate road categories")
+            normalized[key] = speed
+        return normalized
+
+    @field_validator("accessibility_facility_categories", mode="before")
+    @classmethod
+    def normalize_facility_categories(cls, value: object) -> object:
+        if not isinstance(value, (list, tuple)):
+            return value
+        categories = tuple(
+            category.strip()
+            for category in value
+            if isinstance(category, str)
+        )
+        if len(categories) != len(value) or any(not category for category in categories):
+            raise ValueError("facility categories must be nonempty strings")
+        if len(set(categories)) != len(categories):
+            raise ValueError("facility categories must be unique")
+        return categories
 
     @field_validator("timezone")
     @classmethod

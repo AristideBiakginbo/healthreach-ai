@@ -1,24 +1,31 @@
 """Public, workspace, and diagnostics pages."""
 
 import asyncio
-import hashlib
 import html
 import json
+import logging
+import math
+from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
 from urllib.parse import urlencode
 
 import geopandas as gpd
 from nicegui import ui
+from nicegui.elements.leaflet import Leaflet
 from nicegui.events import UploadEventArguments
+from pydantic import ValidationError
+from shapely.errors import GEOSException
 
+from app.api.data import DataStatus, get_data_status
 from app.config import get_settings
 from app.data_engineering.catalog import (
     list_catalog,
     list_study_areas,
-    save_catalog_records,
 )
-from app.data_engineering.ingestion import import_local_geodata
+from app.data_engineering.classification import unambiguous_study_area_classification
+from app.data_engineering.local_import import LocalImportError, import_uploaded_dataset
 from app.data_engineering.pipeline import run_synthetic_pipeline
 from app.data_engineering.schemas import (
     DataClassification,
@@ -27,9 +34,16 @@ from app.data_engineering.schemas import (
     ValidationStatus,
 )
 from app.data_engineering.storage import study_area_directory
+from app.domain.study_area import DataAvailability, StudyArea
 from app.equity.service import (
     get_equity_status,
     get_equity_summary,
+)
+from app.geospatial.configuration import (
+    AccessibilityConfiguration,
+    available_facility_categories,
+    effective_facility_categories,
+    resolve_accessibility_configuration,
 )
 from app.geospatial.service import (
     accessibility_outputs_are_current,
@@ -46,7 +60,407 @@ from app.ui.copy import (
     TAGLINE,
     WORKSPACE_NAVIGATION_GROUPS,
 )
+from app.ui.health_map import register_health_map_page
+from app.ui.resource_planning import register_resource_planning_page
+from app.ui.study_area_selection import (
+    select_default_study_area,
+    study_area_classification_label,
+)
 from app.ui.theme import apply_theme
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class ReadinessSnapshot:
+    study_areas: tuple[StudyArea, ...]
+    catalog_records: tuple[DatasetCatalogRecord, ...]
+    status: DataStatus | None
+    metadata_unavailable: bool = False
+
+
+@dataclass(frozen=True)
+class PersistedAccessibilityAnalysis:
+    summary: dict[str, object] | None
+    thresholds: tuple[int, ...] = ()
+    facility_types: tuple[str, ...] = ()
+    issue: str | None = None
+    stale: bool = False
+
+
+def _load_readiness_snapshot(study_area_id: str | None = None) -> ReadinessSnapshot:
+    """Load catalog-backed readiness through the existing study-area and status services."""
+    try:
+        study_areas = tuple(list_study_areas())
+        status = get_data_status(study_area_id)
+        catalog_records = tuple(list_catalog(study_area_id))
+    except (OSError, json.JSONDecodeError, ValidationError):
+        logger.exception("Study-area readiness metadata could not be loaded")
+        return ReadinessSnapshot((), (), None, metadata_unavailable=True)
+    return ReadinessSnapshot(study_areas, catalog_records, status)
+
+
+def _load_persisted_accessibility_analysis(
+    directory: Path,
+    study_area_id: str,
+    configuration: AccessibilityConfiguration,
+) -> PersistedAccessibilityAnalysis:
+    metadata_path = directory / "accessibility-analysis.json"
+    summary_path = directory / "accessibility-summary.json"
+    if not metadata_path.is_file() or not summary_path.is_file():
+        return PersistedAccessibilityAnalysis(
+            None,
+            issue="No persisted analysis with recorded parameters is available.",
+        )
+    try:
+        metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+        summary = json.loads(summary_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return PersistedAccessibilityAnalysis(
+            None,
+            issue="Persisted analysis metadata could not be read.",
+        )
+    if not isinstance(metadata, dict) or not isinstance(summary, dict):
+        return PersistedAccessibilityAnalysis(
+            None,
+            issue="Persisted analysis metadata has an invalid format.",
+        )
+    try:
+        outputs_are_current = accessibility_outputs_are_current(directory, configuration)
+    except (OSError, ValueError, RuntimeError):
+        logger.warning(
+            "Could not verify persisted accessibility analysis provenance in %s",
+            directory,
+            exc_info=True,
+        )
+        outputs_are_current = False
+    if outputs_are_current is not True:
+        return PersistedAccessibilityAnalysis(
+            None,
+            issue="Stored accessibility analysis is out of date or lacks provenance.",
+            stale=True,
+        )
+    parameters = metadata.get("parameters")
+    thresholds_value = parameters.get("threshold_minutes") if isinstance(parameters, dict) else None
+    facility_types_value = (
+        parameters.get("facility_types") if isinstance(parameters, dict) else None
+    )
+    analysis_id = metadata.get("analysis_id")
+    if (
+        metadata.get("study_area_id") != study_area_id
+        or (
+            isinstance(metadata.get("configuration_fingerprint"), str)
+            and metadata["configuration_fingerprint"] != configuration.fingerprint
+        )
+        or not isinstance(analysis_id, str)
+        or not analysis_id
+        or analysis_id != summary.get("analysis_id")
+        or not isinstance(thresholds_value, list)
+        or not thresholds_value
+        or not all(type(value) is int and value > 0 for value in thresholds_value)
+        or len(set(thresholds_value)) != len(thresholds_value)
+        or not isinstance(facility_types_value, list)
+        or not all(isinstance(value, str) and bool(value.strip()) for value in facility_types_value)
+    ):
+        return PersistedAccessibilityAnalysis(
+            None,
+            issue="Persisted analysis parameters are incomplete or inconsistent.",
+        )
+    return PersistedAccessibilityAnalysis(
+        summary=summary,
+        thresholds=tuple(thresholds_value),
+        facility_types=tuple(facility_types_value),
+    )
+
+
+def _coverage_row(
+    summary: dict[str, object],
+    threshold_minutes: int,
+) -> dict[str, object] | None:
+    coverage = summary.get("coverage")
+    if not isinstance(coverage, list):
+        return None
+    return next(
+        (
+            cast(dict[str, object], row)
+            for row in coverage
+            if isinstance(row, dict) and row.get("threshold_min") == threshold_minutes
+        ),
+        None,
+    )
+
+
+def _format_summary_number(value: object, decimal_places: int = 0) -> str:
+    if (
+        not isinstance(value, (int, float))
+        or isinstance(value, bool)
+        or not math.isfinite(float(value))
+    ):
+        return "Unavailable"
+    return f"{value:,.{decimal_places}f}"
+
+
+def _selected_facility_types(value: object) -> tuple[str, ...]:
+    if not isinstance(value, (list, tuple)):
+        return ()
+    return tuple(sorted({item for item in value if isinstance(item, str)}))
+
+
+def _validate_accessibility_run_parameters(
+    threshold_value: object,
+    facility_values: object,
+    allowed_thresholds: tuple[int, ...],
+    allowed_facility_types: set[str],
+) -> tuple[int, tuple[str, ...]]:
+    if type(threshold_value) is not int or threshold_value not in allowed_thresholds:
+        raise ValueError("Select an available travel-time threshold before running analysis.")
+    if facility_values is None:
+        facility_values = ()
+    if not isinstance(facility_values, (list, tuple)) or not all(
+        isinstance(value, str) and value in allowed_facility_types for value in facility_values
+    ):
+        raise ValueError("Select valid facility types or leave the filter empty.")
+    return threshold_value, tuple(
+        sorted({value for value in facility_values if isinstance(value, str)})
+    )
+
+
+def _persisted_parameters_match(
+    persisted: PersistedAccessibilityAnalysis | None,
+    threshold_minutes: int,
+    facility_types: tuple[str, ...],
+) -> bool:
+    return (
+        persisted is not None
+        and persisted.summary is not None
+        and threshold_minutes in persisted.thresholds
+        and tuple(sorted(persisted.facility_types)) == facility_types
+    )
+
+
+def _load_accessibility_map_data(
+    directory: Path,
+) -> tuple[
+    dict[str, object] | None,
+    gpd.GeoDataFrame | None,
+    tuple[float, float] | None,
+    str | None,
+]:
+    boundary_geojson: dict[str, object] | None = None
+    facilities: gpd.GeoDataFrame | None = None
+    center: tuple[float, float] | None = None
+    boundary_notice: str | None = None
+
+    boundary_path = directory / "administrative.geojson"
+    if boundary_path.is_file():
+        try:
+            boundary = gpd.read_file(boundary_path).to_crs("EPSG:4326")
+            boundary = boundary[boundary.geometry.notna() & ~boundary.geometry.is_empty]
+            if boundary.empty:
+                boundary_notice = "Study-area boundary geometry is empty."
+            else:
+                union = boundary.geometry.union_all()
+                centroid = union.centroid
+                if union.is_empty or not math.isfinite(centroid.x + centroid.y):
+                    boundary_notice = "Study-area boundary geometry is unavailable."
+                else:
+                    payload = json.loads(boundary.to_json())
+                    if isinstance(payload, dict):
+                        boundary_geojson = payload
+                        center = (centroid.y, centroid.x)
+                    else:
+                        boundary_notice = "Study-area boundary geometry is unavailable."
+        except (OSError, ValueError, RuntimeError, GEOSException):
+            logger.warning(
+                "Could not load accessibility boundary geometry from %s",
+                boundary_path,
+                exc_info=True,
+            )
+            boundary_notice = "Study-area boundary geometry could not be loaded."
+    else:
+        boundary_notice = "Study-area boundary geometry is missing."
+
+    facilities_path = directory / "facilities.geojson"
+    if facilities_path.is_file():
+        try:
+            facilities = gpd.read_file(facilities_path).to_crs("EPSG:4326")
+            facilities = facilities[facilities.geometry.notna() & ~facilities.geometry.is_empty]
+        except (OSError, ValueError, RuntimeError, GEOSException):
+            logger.warning(
+                "Could not load accessibility facility geometry from %s",
+                facilities_path,
+                exc_info=True,
+            )
+            facilities = None
+
+    if center is None and facilities is not None and not facilities.empty:
+        try:
+            centroid = facilities.geometry.union_all().centroid
+            if not centroid.is_empty and math.isfinite(centroid.x + centroid.y):
+                center = (centroid.y, centroid.x)
+        except GEOSException:
+            logger.warning(
+                "Could not derive a map center from facility geometries in %s",
+                facilities_path,
+                exc_info=True,
+            )
+
+    return boundary_geojson, facilities, center, boundary_notice
+
+
+def _add_accessibility_map_layers(
+    map_widget: Leaflet,
+    boundary_geojson: dict[str, object] | None,
+    facilities: gpd.GeoDataFrame | None,
+) -> None:
+    if boundary_geojson is not None:
+        map_widget.generic_layer(
+            name="geoJSON",
+            args=[
+                boundary_geojson,
+                {
+                    "style": {
+                        "color": "#134E4A",
+                        "weight": 3,
+                        "fillOpacity": 0.02,
+                    },
+                },
+            ],
+        )
+    if facilities is not None:
+        for _, row in facilities.head(100).iterrows():
+            point = row.geometry.centroid
+            if not point.is_empty and math.isfinite(point.x + point.y):
+                map_widget.marker(latlng=(point.y, point.x))
+
+
+def _classification_label(records: tuple[DatasetCatalogRecord, ...]) -> str:
+    classifications = {record.classification for record in records}
+    if classifications == {DataClassification.REAL}:
+        return "Real-data study area"
+    if classifications == {DataClassification.SYNTHETIC}:
+        return "Synthetic demonstration"
+    if classifications == {DataClassification.REAL, DataClassification.SYNTHETIC}:
+        return "Mixed real and synthetic datasets"
+    return "No catalog datasets"
+
+
+def _catalog_status_summary(
+    records: tuple[DatasetCatalogRecord, ...],
+    status_getter: Callable[[DatasetCatalogRecord], str],
+) -> str:
+    counts: dict[str, int] = {}
+    for record in records:
+        status = status_getter(record).replace("_", " ")
+        counts[status] = counts.get(status, 0) + 1
+    return (
+        " · ".join(f"{status.title()} {count}" for status, count in sorted(counts.items()))
+        or "No catalog datasets"
+    )
+
+
+def _workspace_map_data_is_validated(
+    records: tuple[DatasetCatalogRecord, ...],
+) -> bool:
+    return bool(records) and all(
+        record.availability_status == DatasetStatus.VALIDATED
+        and record.validation_status == ValidationStatus.VALIDATED
+        for record in records
+    )
+
+
+def _render_workspace_geographic_overview(
+    study_area_id: str,
+    records: tuple[DatasetCatalogRecord, ...],
+) -> None:
+    with ui.element("section").classes("workspace-overview-panel"):
+        ui.label("Geographic overview").classes("workspace-overview-heading")
+        if not _workspace_map_data_is_validated(records):
+            ui.label(
+                "Map unavailable: catalog data for this study area is not fully validated."
+            ).classes("workspace-overview-copy")
+            return
+
+        boundary, facilities, center, boundary_notice = _load_accessibility_map_data(
+            study_area_directory(study_area_id)
+        )
+        if center is None:
+            ui.label(
+                "Map unavailable: no valid persisted boundary or facility locations "
+                "could be loaded."
+            ).classes("workspace-overview-copy")
+        else:
+            map_widget = ui.leaflet(center=center, zoom=8).classes("accessibility-map")
+            map_widget.run_map_method("scrollWheelZoom.disable")
+            _add_accessibility_map_layers(map_widget, boundary, facilities)
+        if boundary_notice is not None:
+            ui.label(boundary_notice).classes("workspace-overview-copy")
+
+
+def _render_workspace_modules() -> None:
+    modules = (
+        (
+            "Health Map",
+            "Explore persisted layers together on the interactive map.",
+            "/map",
+        ),
+        (
+            "Data Explorer",
+            "Review datasets, provenance, and validation status.",
+            "/data",
+        ),
+        (
+            "Accessibility",
+            "View persisted access results and recorded analysis parameters.",
+            "/accessibility",
+        ),
+        (
+            "Priority Intelligence",
+            "Explore persisted equity-priority results for a study area.",
+            "/priority",
+        ),
+        (
+            "Resource Planning",
+            "Inspect scenarios and reopen persisted planning solutions.",
+            "/resource-planning",
+        ),
+    )
+    with ui.element("section").classes("workspace-overview-section"):
+        ui.label("Explore platform modules").classes("workspace-overview-heading")
+        with ui.element("div").classes("workspace-module-grid"):
+            for name, description, target in modules:
+                with ui.link(target=target).classes("workspace-module-link"):
+                    ui.label(name).classes("workspace-module-title")
+                    ui.label(description).classes("workspace-module-copy")
+
+
+def _readiness_summary(snapshot: ReadinessSnapshot) -> str:
+    if snapshot.metadata_unavailable or snapshot.status is None:
+        return "Study-area and catalog metadata could not be read; readiness is unknown."
+    status = snapshot.status
+    if status.study_area_count == 0:
+        return "No study areas are configured."
+    area_label = "study area" if status.study_area_count == 1 else "study areas"
+    return (
+        f"{status.study_area_count} {area_label} configured · "
+        f"{status.validated_dataset_count} of {status.dataset_count} catalog datasets "
+        "marked validated."
+    )
+
+
+def _readiness_state(snapshot: ReadinessSnapshot) -> str:
+    if snapshot.metadata_unavailable or snapshot.status is None:
+        return "Unknown"
+    status = snapshot.status
+    if status.study_area_count == 0:
+        return "Not configured"
+    if status.dataset_count == 0:
+        return "No catalog data"
+    if status.validated_dataset_count == 0:
+        return "No validated datasets"
+    if status.validated_dataset_count < status.dataset_count:
+        return "Partially validated"
+    return "Catalog validation recorded"
 
 
 def register_pages() -> None:
@@ -54,6 +468,7 @@ def register_pages() -> None:
 
     @ui.page("/")
     def landing_page() -> None:
+        readiness = _load_readiness_snapshot()
         apply_theme()
         render_public_header()
         with ui.element("div").classes("landing-main"):
@@ -73,7 +488,19 @@ def register_pages() -> None:
                         ui.link("Explore capabilities", "#capabilities").classes(
                             "action-link action-secondary"
                         )
-                    ui.label("No validated study areas are available yet.").classes("landing-note")
+                    ui.label(_readiness_summary(readiness)).classes("landing-note")
+                    if not readiness.metadata_unavailable:
+                        for area in readiness.study_areas:
+                            area_records = tuple(
+                                record
+                                for record in readiness.catalog_records
+                                if record.study_area_id == area.study_area_id
+                            )
+                            area_name = area.administrative_region or area.country_name
+                            ui.label(
+                                f"{area_name} · {_classification_label(area_records)} · "
+                                f"{area.data_availability.value.replace('_', ' ')}"
+                            ).classes("landing-note")
                 with (
                     ui.element("section")
                     .props('aria-label="International product design"')
@@ -91,30 +518,57 @@ def register_pages() -> None:
             with ui.element("section").props('id="capabilities"').classes("capabilities-section"):
                 with ui.element("div").classes("section-heading-row"):
                     with ui.element("h2").classes("section-heading"):
-                        ui.label("Planned capabilities")
-                    ui.label("Not available yet").classes("section-context")
+                        ui.label("Implemented modules")
+                    ui.label("Input-dependent").classes("section-context")
                 with ui.element("div").classes("capability-grid"):
                     for title, description in (
                         (
-                            "Healthcare accessibility",
-                            "Compare travel access using documented, configurable assumptions.",
+                            "Modeled Accessibility Analysis",
+                            "Estimate travel access from configured population, facility, "
+                            "and road inputs.",
                         ),
                         (
-                            "Health equity context",
-                            "Interpret sourced indicators with coverage and limitations.",
+                            "Priority Intelligence",
+                            "Screen persisted population-cell access results; this is not "
+                            "an administrative-area ranking.",
                         ),
                         (
-                            "Resource planning",
-                            "Compare mobile service options with human oversight.",
+                            "Resource Planning",
+                            "Optimize compatible persisted scenarios; selected locations "
+                            "are hypothetical.",
                         ),
                     ):
                         with ui.element("div").classes("capability-item"):
                             ui.label(title).classes("capability-title")
                             ui.label(description).classes("capability-copy")
+                ui.label(
+                    "Catalog validation does not establish facility operations, service capacity, "
+                    "or real-world access."
+                ).classes("capability-copy")
         render_public_footer()
 
     @ui.page("/workspace")
-    def workspace_page() -> None:
+    def workspace_page(study_area_id: str | None = None) -> None:
+        readiness = _load_readiness_snapshot()
+        areas = readiness.study_areas
+        selected_area = next(
+            (area for area in areas if area.study_area_id == study_area_id),
+            None,
+        )
+        if selected_area is None:
+            selected_area = select_default_study_area(
+                areas,
+                readiness.catalog_records,
+                get_settings().preferred_real_pilot_study_area_id,
+            )
+        if selected_area is None and areas:
+            selected_area = min(
+                areas,
+                key=lambda area: (
+                    area.study_area_id.casefold(),
+                    area.study_area_id,
+                ),
+            )
         apply_theme()
         navigation_toggled = False
         layout = ui.element("div").classes("workspace-shell")
@@ -192,6 +646,26 @@ def register_pages() -> None:
                                         ui.label("Priority Intelligence").classes(
                                             "workspace-nav-label"
                                         )
+                                elif label == "Health Map":
+                                    with (
+                                        ui.link(target="/map")
+                                        .props('aria-label="Health Map"')
+                                        .classes("workspace-nav-link")
+                                    ):
+                                        ui.icon(icon).classes("workspace-nav-icon").props(
+                                            "aria-hidden=true"
+                                        )
+                                        ui.label(label).classes("workspace-nav-label")
+                                elif label == "Resource Planning":
+                                    with (
+                                        ui.link(target="/resource-planning")
+                                        .props('aria-label="Resource Planning"')
+                                        .classes("workspace-nav-link")
+                                    ):
+                                        ui.icon(icon).classes("workspace-nav-icon").props(
+                                            "aria-hidden=true"
+                                        )
+                                        ui.label(label).classes("workspace-nav-label")
                                 else:
                                     with (
                                         ui.element("div")
@@ -227,58 +701,129 @@ def register_pages() -> None:
                             ui.icon("chevron_right").props("aria-hidden=true")
                             ui.label("Overview").classes("breadcrumb-current")
                     with ui.element("div").classes("workspace-topbar-end"):
-                        areas = list_study_areas()
-                        if areas:
-                            real_area = next(
-                                (area for area in areas if area.study_area_id == "morocco-azilal"),
-                                areas[0],
+                        if readiness.metadata_unavailable:
+                            ui.label("Study area context unavailable").props(
+                                'aria-label="Study area context unavailable"'
+                            ).classes("study-area-context")
+                        elif selected_area is not None:
+                            area_name = (
+                                selected_area.administrative_region or selected_area.country_name
                             )
-                            ui.button(
-                                real_area.administrative_region or real_area.country_name,
-                                icon="public",
-                            ).props('disable flat aria-label="Study area selector"').classes(
-                                "study-area-selector"
-                            )
+                            ui.label(
+                                f"Study area · {area_name} · {selected_area.study_area_id}"
+                            ).props('aria-label="Study area context"').classes("study-area-context")
                         else:
-                            ui.button("No area", icon="public").props(
-                                'disable flat aria-label="Study area selector; no validated '
-                                'study areas are available"'
-                            ).classes("study-area-selector")
+                            context = (
+                                "No study area configured"
+                                if not areas
+                                else "No eligible study area selected"
+                            )
+                            ui.label(context).props(f'aria-label="{context}"').classes(
+                                "study-area-context"
+                            )
 
                 with ui.element("main").classes("workspace-content"):
                     render_page_heading(
                         "Overview",
-                        "A global workspace for healthcare access planning.",
+                        "Territorial overview of study-area data and planning workflows.",
                     )
-                    if areas:
-                        overview_real_area = next(
-                            (area for area in areas if area.study_area_id == "morocco-azilal"),
-                            None,
+                    if readiness.metadata_unavailable:
+                        render_empty_state(
+                            "Study-area status unavailable.",
+                            "Metadata could not be read. Data readiness cannot be determined.",
                         )
-                        if overview_real_area:
-                            with ui.element("section").classes("empty-state"):
-                                ui.icon("public").classes("empty-state-icon")
+                    elif selected_area is not None:
+                        area_readiness = _load_readiness_snapshot(selected_area.study_area_id)
+                        with ui.element("section").classes("workspace-area-summary"):
+                            with ui.element("div").classes("workspace-area-heading"):
+                                ui.icon("public").classes("workspace-area-icon")
+                                with ui.element("div"):
+                                    ui.label(
+                                        selected_area.administrative_region
+                                        or selected_area.country_name
+                                    ).classes("workspace-area-title")
+                                    ui.label(selected_area.study_area_id).classes(
+                                        "workspace-area-id"
+                                    )
+                            if area_readiness.metadata_unavailable or area_readiness.status is None:
                                 ui.label(
-                                    overview_real_area.administrative_region
-                                    or overview_real_area.country_name
-                                ).classes("empty-state-title")
+                                    "Catalog status unavailable; dataset readiness is unknown."
+                                ).classes("workspace-overview-copy")
+                            else:
+                                area_status = area_readiness.status
+                                availability_summary = _catalog_status_summary(
+                                    area_readiness.catalog_records,
+                                    lambda record: record.availability_status.value,
+                                )
+                                validation_summary = _catalog_status_summary(
+                                    area_readiness.catalog_records,
+                                    lambda record: record.validation_status.value,
+                                )
                                 ui.label(
-                                    "Real boundary, population, facilities, "
-                                    "and roads are available."
-                                ).classes("empty-state-copy")
-                        else:
-                            render_empty_state(
-                                "No validated study areas available.",
-                                "No real study area is currently marked validated.",
+                                    f"{_classification_label(area_readiness.catalog_records)} · "
+                                    f"Study-area status: "
+                                    f"{selected_area.data_availability.value.replace('_', ' ')}"
+                                ).classes("workspace-overview-copy")
+                                ui.label(f"Data availability · {availability_summary}").classes(
+                                    "workspace-overview-copy"
+                                )
+                                ui.label(f"Validation status · {validation_summary}").classes(
+                                    "workspace-overview-copy"
+                                )
+                                if area_status.dataset_count == 0:
+                                    ui.label(
+                                        "No datasets are recorded for this study area."
+                                    ).classes("workspace-overview-copy")
+                            ui.label(
+                                "Catalog validation does not verify facility operations, "
+                                "capacity, or real-world access."
+                            ).classes("workspace-overview-copy")
+                        if not area_readiness.metadata_unavailable:
+                            _render_workspace_geographic_overview(
+                                selected_area.study_area_id,
+                                area_readiness.catalog_records,
                             )
                     else:
-                        render_empty_state(
-                            "No study areas available.",
-                            "No validated study areas or datasets are connected.",
-                        )
+                        if areas:
+                            render_empty_state(
+                                "No eligible study area is available.",
+                                "Configured study areas do not currently have validated "
+                                "catalog datasets.",
+                            )
+                        else:
+                            render_empty_state(
+                                "No study areas are configured.",
+                                "Configure a study area and add its dataset records "
+                                "to the catalog.",
+                            )
+                    _render_workspace_modules()
 
     @ui.page("/data")
     def data_explorer_page(study_area_id: str | None = None) -> None:
+        readiness = _load_readiness_snapshot()
+        study_areas = readiness.study_areas
+        selected_area = (
+            next(
+                (area for area in study_areas if area.study_area_id == study_area_id),
+                None,
+            )
+            if study_area_id is not None
+            else select_default_study_area(
+                study_areas,
+                readiness.catalog_records,
+                get_settings().preferred_real_pilot_study_area_id,
+            )
+        )
+        selected_study_area = selected_area.study_area_id if selected_area is not None else None
+        study_area_options = {area.study_area_id: area.study_area_id for area in study_areas}
+        selected_classification = (
+            unambiguous_study_area_classification(
+                selected_study_area,
+                readiness.catalog_records,
+            )
+            if selected_study_area is not None
+            else None
+        )
         apply_theme()
         navigation_toggled = False
         layout = ui.element("div").classes("workspace-shell")
@@ -354,6 +899,26 @@ def register_pages() -> None:
                                         ui.label("Priority Intelligence").classes(
                                             "workspace-nav-label"
                                         )
+                                elif label == "Health Map":
+                                    with (
+                                        ui.link(target="/map")
+                                        .props('aria-label="Health Map"')
+                                        .classes("workspace-nav-link")
+                                    ):
+                                        ui.icon(icon).classes("workspace-nav-icon").props(
+                                            "aria-hidden=true"
+                                        )
+                                        ui.label(label).classes("workspace-nav-label")
+                                elif label == "Resource Planning":
+                                    with (
+                                        ui.link(target="/resource-planning")
+                                        .props('aria-label="Resource Planning"')
+                                        .classes("workspace-nav-link")
+                                    ):
+                                        ui.icon(icon).classes("workspace-nav-icon").props(
+                                            "aria-hidden=true"
+                                        )
+                                        ui.label(label).classes("workspace-nav-label")
                                 elif is_active:
                                     with (
                                         ui.link(target="/workspace")
@@ -397,25 +962,14 @@ def register_pages() -> None:
                             ui.icon("chevron_right").props("aria-hidden=true")
                             ui.label("Data Explorer").classes("breadcrumb-current")
                     with ui.element("div").classes("workspace-topbar-end"):
-                        study_areas = list_study_areas()
-                        study_area_options = {
-                            item.study_area_id: item.study_area_id for item in study_areas
-                        }
-                        selected_study_area = (
-                            study_area_id
-                            if study_area_id in study_area_options
-                            else (
-                                "morocco-azilal"
-                                if "morocco-azilal" in study_area_options
-                                else (study_areas[0].study_area_id if study_areas else None)
-                            )
-                        )
                         ui.select(
                             study_area_options,
                             value=selected_study_area,
                             label="Study area",
-                            on_change=lambda event: ui.navigate.to(
-                                f"/data?study_area_id={event.value}"
+                            on_change=lambda event: (
+                                ui.navigate.to(f"/data?study_area_id={event.value}")
+                                if event.value is not None
+                                else None
                             ),
                         ).props("dense outlined").classes("data-study-selector")
 
@@ -424,7 +978,41 @@ def register_pages() -> None:
                         "Data Explorer",
                         "Dataset catalog, provenance, and validation status.",
                     )
-                    catalog = list_catalog(selected_study_area)
+                    catalog = (
+                        [
+                            record
+                            for record in readiness.catalog_records
+                            if record.study_area_id == selected_study_area
+                        ]
+                        if selected_study_area is not None
+                        else []
+                    )
+                    if readiness.metadata_unavailable:
+                        ui.label(
+                            "Study-area metadata is unavailable; imports are disabled."
+                        ).classes("quality-copy")
+                    elif selected_area is None:
+                        selection_message = (
+                            "The requested study area is not configured. "
+                            "Choose a configured area before importing."
+                            if study_area_id is not None
+                            else "No eligible study area is selected. "
+                            "Choose a configured area before importing."
+                        )
+                        ui.label(selection_message).classes("quality-copy")
+                    else:
+                        classification_text = (
+                            (
+                                "Real data"
+                                if selected_classification == DataClassification.REAL
+                                else "Synthetic demonstration"
+                            )
+                            if selected_classification is not None
+                            else "classification requires explicit selection"
+                        )
+                        ui.label(
+                            f"Upload target · {selected_study_area} · {classification_text}"
+                        ).classes("data-import-context")
                     with ui.element("div").classes("data-toolbar"):
                         with ui.row().classes("data-toolbar-actions"):
                             ui.button(
@@ -433,72 +1021,107 @@ def register_pages() -> None:
                                 on_click=run_synthetic,
                             ).props("no-caps unelevated").classes("action-primary-button")
 
+                            if selected_classification is None:
+                                classification_options = {
+                                    DataClassification.REAL.value: "Real data",
+                                    DataClassification.SYNTHETIC.value: ("Synthetic demonstration"),
+                                }
+                                classification_value = None
+                            else:
+                                classification_options = {
+                                    selected_classification.value: (
+                                        "Real data"
+                                        if selected_classification == DataClassification.REAL
+                                        else "Synthetic demonstration"
+                                    )
+                                }
+                                classification_value = selected_classification.value
+                            classification_select = ui.select(
+                                classification_options,
+                                value=classification_value,
+                                label="Data classification",
+                            ).props("dense outlined")
+                            if selected_classification is not None:
+                                classification_select.disable()
+
+                            upload_in_progress = False
+
                             async def handle_upload(
                                 event: UploadEventArguments,
                             ) -> None:
-                                areas = list_study_areas()
-                                if not areas:
+                                nonlocal upload_in_progress
+                                if upload_in_progress:
                                     ui.notify(
-                                        "Create or run a synthetic study area before importing.",
+                                        "An import is already in progress. Please wait.",
                                         type="warning",
                                     )
                                     return
-                                study_area_id = areas[0].study_area_id
-                                name = Path(event.file.name).name
-                                suffix = Path(name).suffix.lower()
-                                if suffix not in {".csv", ".geojson", ".json"}:
+                                upload_in_progress = True
+                                upload_widget.disable()
+                                imported = False
+                                try:
+                                    if readiness.metadata_unavailable:
+                                        raise LocalImportError(
+                                            "Study-area metadata is unavailable. "
+                                            "Imports are disabled."
+                                        )
+                                    if selected_study_area is None:
+                                        raise LocalImportError(
+                                            "Select a configured study area before importing."
+                                        )
+                                    selected_classification_value = classification_select.value
+                                    try:
+                                        classification = DataClassification(
+                                            str(selected_classification_value)
+                                        )
+                                    except ValueError:
+                                        classification = None
+                                    content = await event.file.read()
+                                    await asyncio.to_thread(
+                                        import_uploaded_dataset,
+                                        event.file.name,
+                                        content,
+                                        selected_study_area,
+                                        classification,
+                                    )
+                                    imported = True
+                                except LocalImportError as error:
+                                    ui.notify(error.user_message, type="negative")
+                                except (OSError, RuntimeError, TypeError, ValueError):
+                                    logger.exception("Local data import failed.")
                                     ui.notify(
-                                        "Supported imports: CSV or GeoJSON.",
+                                        "Import failed because the file could not be "
+                                        "processed or saved. Check the file and storage, "
+                                        "then try again.",
                                         type="negative",
                                     )
-                                    return
-                                raw_directory = Path("data") / "raw" / study_area_id
-                                raw_directory.mkdir(parents=True, exist_ok=True)
-                                source_path = raw_directory / name
-                                content = await event.file.read()
-                                source_path.write_bytes(content)
-                                destination = study_area_directory(study_area_id) / (
-                                    "import.geojson" if suffix != ".csv" else "import.gpkg"
-                                )
-                                frame = import_local_geodata(
-                                    source_path,
-                                    destination,
-                                    "other",
-                                )
-                                checksum = hashlib.sha256(destination.read_bytes()).hexdigest()
-                                dataset_id = f"{study_area_id}-local-import"
-                                save_catalog_records(
-                                    [
-                                        DatasetCatalogRecord(
-                                            dataset_id=dataset_id,
-                                            study_area_id=study_area_id,
-                                            dataset_name=name,
-                                            source_organization="Local import",
-                                            source_url=None,
-                                            license_status="Unknown",
-                                            download_timestamp=None,
-                                            file_checksum=f"sha256:{checksum}",
-                                            data_format=suffix.removeprefix(".").upper(),
-                                            crs=str(frame.crs) if frame.crs else None,
-                                            record_count=len(frame),
-                                            classification=DataClassification.REAL,
-                                            availability_status=DatasetStatus.DOWNLOADED,
-                                            validation_status=ValidationStatus.NOT_ASSESSED,
-                                            known_limitations=(
-                                                "Imported data has not been operationally "
-                                                "validated.",
-                                            ),
-                                        )
-                                    ]
-                                )
-                                ui.notify("Data imported; validation required.", type="warning")
-                                ui.navigate.reload()
+                                finally:
+                                    upload_widget.enable()
+                                    upload_in_progress = False
+                                if imported:
+                                    ui.notify(
+                                        "Data imported as downloaded; validation has "
+                                        "not been assessed.",
+                                        type="positive",
+                                    )
+                                    ui.navigate.reload()
 
-                            ui.upload(
-                                label="Import data",
-                                auto_upload=True,
-                                on_upload=handle_upload,
-                            ).props("accept=.csv,.geojson,.json").classes("data-upload")
+                            upload_widget = (
+                                ui.upload(
+                                    label="Import data",
+                                    auto_upload=True,
+                                    on_upload=handle_upload,
+                                )
+                                .props("accept=.csv,.geojson,.json")
+                                .classes("data-upload")
+                            )
+                            if selected_study_area is None:
+                                upload_widget.disable()
+                            ui.label(
+                                "Imports are recorded as downloaded and not assessed. "
+                                "No generic validation action is available for arbitrary "
+                                "local imports."
+                            ).classes("quality-copy")
 
                     catalog_rows = [
                         {
@@ -506,7 +1129,8 @@ def register_pages() -> None:
                             "Study area": record.study_area_id,
                             "Source": record.source_organization,
                             "Classification": record.classification.value,
-                            "Status": record.validation_status.value,
+                            "Dataset status": record.availability_status.value,
+                            "Validation status": record.validation_status.value,
                             "Records": (
                                 str(record.record_count)
                                 if record.record_count is not None
@@ -530,7 +1154,16 @@ def register_pages() -> None:
                                     "label": "Classification",
                                     "field": "Classification",
                                 },
-                                {"name": "Status", "label": "Status", "field": "Status"},
+                                {
+                                    "name": "Dataset status",
+                                    "label": "Dataset status",
+                                    "field": "Dataset status",
+                                },
+                                {
+                                    "name": "Validation status",
+                                    "label": "Validation status",
+                                    "field": "Validation status",
+                                },
                                 {"name": "Records", "label": "Records", "field": "Records"},
                             ],
                             rows=catalog_rows,
@@ -563,12 +1196,12 @@ def register_pages() -> None:
                                 with ui.element("div").classes("quality-row"):
                                     ui.label(dataset_id).classes("quality-dataset")
                                     record_count = report.get("record_count")
-                                    readiness = report.get("readiness_status", "loaded")
+                                    report_status = report.get("readiness_status", "loaded")
                                     if record_count is None:
-                                        ui.label(str(readiness)).classes("quality-copy")
+                                        ui.label(str(report_status)).classes("quality-copy")
                                     else:
                                         ui.label(
-                                            f"Records: {record_count} · Readiness: {readiness}"
+                                            f"Records: {record_count} · Readiness: {report_status}"
                                         ).classes("quality-copy")
                         else:
                             ui.label("No quality reports loaded.").classes("quality-copy")
@@ -587,10 +1220,68 @@ def register_pages() -> None:
             else:
                 layout.classes(remove="navigation-toggled")
 
-        study_areas = list_study_areas()
-        selected_id = next(
-            (area.study_area_id for area in study_areas if area.study_area_id == "morocco-azilal"),
-            study_areas[0].study_area_id if study_areas else None,
+        readiness = _load_readiness_snapshot()
+        selected_area = select_default_study_area(
+            readiness.study_areas,
+            readiness.catalog_records,
+            get_settings().preferred_real_pilot_study_area_id,
+        )
+        selected_id = selected_area.study_area_id if selected_area is not None else None
+        selected_classification = (
+            study_area_classification_label(
+                selected_id,
+                readiness.catalog_records,
+            )
+            if selected_id is not None
+            else "Data classification unavailable"
+        )
+        directory = study_area_directory(selected_id) if selected_id is not None else None
+        configuration: AccessibilityConfiguration | None = None
+        configuration_error: str | None = None
+        facility_categories: tuple[str, ...] = ()
+        if selected_area is not None and directory is not None:
+            try:
+                configuration = resolve_accessibility_configuration(selected_area)
+                facility_categories = effective_facility_categories(
+                    configuration,
+                    available_facility_categories(directory),
+                )
+            except (OSError, RuntimeError, TypeError, ValueError) as error:
+                configuration_error = str(error)
+        persisted = (
+            _load_persisted_accessibility_analysis(directory, selected_id, configuration)
+            if (
+                directory is not None
+                and selected_id is not None
+                and configuration is not None
+            )
+            else PersistedAccessibilityAnalysis(
+                None,
+                issue=(
+                    configuration_error
+                    or "No eligible study area has persisted analysis parameters."
+                ),
+            )
+        )
+        thresholds = (
+            list(configuration.thresholds_minutes)
+            if configuration is not None
+            else []
+        )
+        initial_threshold = (
+            30 if 30 in thresholds else (thresholds[0] if thresholds else 0)
+        )
+        if persisted.summary is not None:
+            initial_threshold = next(
+                (
+                    value
+                    for value in (30, *persisted.thresholds)
+                    if value in thresholds
+                ),
+                initial_threshold,
+            )
+        initial_facility_types = (
+            list(persisted.facility_types) if persisted.summary is not None else []
         )
 
         with layout:
@@ -648,6 +1339,26 @@ def register_pages() -> None:
                                         ui.label("Priority Intelligence").classes(
                                             "workspace-nav-label"
                                         )
+                                elif label == "Health Map":
+                                    with (
+                                        ui.link(target="/map")
+                                        .props('aria-label="Health Map"')
+                                        .classes("workspace-nav-link")
+                                    ):
+                                        ui.icon(icon).classes("workspace-nav-icon").props(
+                                            "aria-hidden=true"
+                                        )
+                                        ui.label(label).classes("workspace-nav-label")
+                                elif label == "Resource Planning":
+                                    with (
+                                        ui.link(target="/resource-planning")
+                                        .props('aria-label="Resource Planning"')
+                                        .classes("workspace-nav-link")
+                                    ):
+                                        ui.icon(icon).classes("workspace-nav-icon").props(
+                                            "aria-hidden=true"
+                                        )
+                                        ui.label(label).classes("workspace-nav-label")
                                 elif is_active:
                                     with (
                                         ui.link(target="/workspace")
@@ -681,176 +1392,395 @@ def register_pages() -> None:
                     ).props('aria-controls="workspace-sidebar" flat').classes(
                         "workspace-topbar-button"
                     )
-                    if selected_id:
-                        ui.label(selected_id).classes("study-area-selector")
+                    if selected_area is not None and selected_id is not None:
+                        ui.label(f"{selected_id} · {selected_classification}").classes(
+                            "study-area-context"
+                        )
 
                 with ui.element("main").classes("workspace-content accessibility-content"):
                     render_page_heading(
                         "Accessibility",
                         "Modeled travel access to mapped healthcare facilities.",
                     )
-                    if selected_id:
-                        threshold_select = ui.select(
-                            options=[15, 30, 45, 60, 90, 120],
-                            value=30,
-                            label="Coverage threshold (minutes)",
-                        ).props("dense outlined")
-                        facility_filter = ui.select(
-                            options={
-                                "": "All mapped types",
-                                "hospital": "Hospital",
-                                "clinic": "Clinic",
-                                "doctor": "Doctor",
-                            },
-                            value="",
-                            label="Facility type",
-                        ).props("dense outlined")
-
-                        async def run_analysis() -> None:
-                            directory = study_area_directory(selected_id)
-                            threshold_tuple = tuple(
-                                sorted(
-                                    {
-                                        int(threshold_select.value),
-                                        15,
-                                        30,
-                                        45,
-                                        60,
-                                        90,
-                                        120,
-                                    }
-                                )
-                            )
-                            try:
-                                summary = await asyncio.to_thread(
-                                    run_accessibility,
-                                    selected_id,
-                                    str(directory),
-                                    threshold_tuple,
-                                    (
-                                        (str(facility_filter.value),)
-                                        if facility_filter.value
-                                        else ()
-                                    ),
-                                )
-                                (directory / "accessibility-summary.json").write_text(
-                                    json.dumps(summary, indent=2),
-                                    encoding="utf-8",
-                                )
-                            except (OSError, ValueError, RuntimeError) as error:
-                                ui.notify(
-                                    f"Accessibility analysis failed: {error}",
-                                    type="negative",
-                                )
-                                return
-                            ui.navigate.reload()
-
-                        ui.button(
-                            "Run analysis",
-                            icon="route",
-                            on_click=run_analysis,
-                        ).props("no-caps unelevated").classes("action-primary-button")
-                    summary: dict[str, object] | None = None
-                    summary_stale = False
-                    if selected_id:
-                        directory = study_area_directory(selected_id)
-                        summary_path = directory / "accessibility-summary.json"
-                        if summary_path.exists():
-                            output_status = accessibility_outputs_are_current(directory)
-                            summary_stale = output_status is False
-                            if not summary_stale:
-                                try:
-                                    loaded_summary = json.loads(
-                                        summary_path.read_text(encoding="utf-8")
-                                    )
-                                except (OSError, json.JSONDecodeError):
-                                    loaded_summary = None
-                                if isinstance(loaded_summary, dict):
-                                    summary = loaded_summary
-
-                    if summary:
-                        coverage_rows = cast(
-                            list[dict[str, object]],
-                            summary["coverage"],
-                        )
-                        threshold_30 = next(
-                            (row for row in coverage_rows if row["threshold_min"] == 30),
-                            None,
-                        )
-                        mean_travel_label = "Unavailable"
-                        if threshold_30 and threshold_30["weighted_mean_travel_time_s"] is not None:
-                            mean_seconds = float(str(threshold_30["weighted_mean_travel_time_s"]))
-                            mean_travel_label = f"{mean_seconds / 60:.1f} min"
-                        with ui.element("div").classes("accessibility-kpis"):
-                            for label, value in (
-                                ("Total population", f"{summary['total_valid_population']:,.0f}"),
-                                (
-                                    "Mapped facilities",
-                                    str(summary["selected_mapped_facility_count"]),
-                                ),
-                                (
-                                    "30-minute coverage",
-                                    (
-                                        f"{threshold_30['coverage_percent']:.1f}%"
-                                        if threshold_30
-                                        else "Unavailable"
-                                    ),
-                                ),
-                                (
-                                    "Mean travel time",
-                                    mean_travel_label,
-                                ),
-                            ):
-                                with ui.element("div").classes("accessibility-kpi"):
-                                    ui.label(label).classes("quality-copy")
-                                    ui.label(value).classes("accessibility-kpi-value")
-
-                        with ui.element("div").classes("accessibility-layout"):
-                            if selected_id is None:
-                                raise RuntimeError("Accessibility page has no selected study area")
-                            boundary = gpd.read_file(
-                                study_area_directory(selected_id) / "administrative.geojson"
-                            ).to_crs("EPSG:4326")
-                            center = boundary.geometry.union_all().centroid
-                            map_widget = ui.leaflet(
-                                center=(center.y, center.x),
-                                zoom=8,
-                            ).classes("accessibility-map")
-                            map_widget.run_map_method(
-                                "scrollWheelZoom.disable",
-                            )
-                            facilities = gpd.read_file(
-                                study_area_directory(selected_id) / "facilities.geojson"
-                            ).to_crs("EPSG:4326")
-                            for _, row in facilities.head(100).iterrows():
-                                point = row.geometry.centroid
-                                map_widget.marker(
-                                    latlng=(point.y, point.x),
-                                )
-
-                            with ui.element("section").classes("quality-panel"):
-                                ui.label("Coverage thresholds").classes("quality-heading")
-                                for row in coverage_rows:
-                                    with ui.element("div").classes("quality-row"):
-                                        ui.label(f"{row['threshold_min']} minutes").classes(
-                                            "quality-dataset"
-                                        )
-                                        ui.label(f"{row['coverage_percent']:.1f}% covered").classes(
-                                            "quality-copy"
-                                        )
-                    else:
+                    if readiness.metadata_unavailable:
                         render_empty_state(
-                            (
-                                "Stored accessibility analysis is out of date."
-                                if summary_stale
-                                else "No accessibility analysis available."
-                            ),
-                            (
-                                "Run the analysis again to match the current input datasets."
-                                if summary_stale
-                                else "The selected study area does not have all required datasets."
-                            ),
+                            "Study-area metadata unavailable.",
+                            "The default study area cannot be selected until its "
+                            "metadata is readable.",
                         )
+                    elif selected_area is None or selected_id is None or directory is None:
+                        render_empty_state(
+                            "No eligible study area is available.",
+                            "Configure a non-unavailable study area with validated catalog data.",
+                        )
+                    else:
+                        ui.label(f"Study area · {selected_id} · {selected_classification}").classes(
+                            "accessibility-study-context"
+                        )
+                        if configuration_error is not None:
+                            render_empty_state(
+                                "Accessibility configuration unavailable.",
+                                configuration_error,
+                            )
+                        elif selected_area.data_availability == DataAvailability.UNAVAILABLE:
+                            render_empty_state(
+                                "Selected study area is unavailable.",
+                                "No accessibility results are displayed for an unavailable area.",
+                            )
+                        else:
+                            assert configuration is not None
+                            facility_options = {
+                                category: category.replace("_", " ").title()
+                                for category in facility_categories
+                            }
+                            for facility_type in initial_facility_types:
+                                facility_options.setdefault(facility_type, facility_type)
+
+                            ui.label(
+                                "Analysis settings · "
+                                f"{configuration.travel_mode.title()} · "
+                                f"{configuration.metric_crs}"
+                            ).classes("accessibility-study-context")
+                            ui.label(
+                                f"Threshold options: {', '.join(map(str, thresholds))} minutes "
+                                f"({configuration.thresholds_source.replace('_', ' ')}). "
+                                f"Road speeds: "
+                                f"{configuration.road_speed_profile_source.replace('_', ' ')}. "
+                                f"Facility categories: "
+                                f"{configuration.facility_categories_source.replace('_', ' ')}."
+                            ).classes("text-caption")
+                            if configuration.compatibility_defaults:
+                                ui.label(
+                                    "Compatibility defaults in use: "
+                                    + ", ".join(
+                                        item.replace("_", " ")
+                                        for item in configuration.compatibility_defaults
+                                    )
+                                    + "."
+                                ).classes("text-caption")
+
+                            threshold_select = ui.select(
+                                options=thresholds,
+                                value=initial_threshold,
+                                label="Coverage threshold (minutes)",
+                            ).props("dense outlined")
+                            facility_filter = ui.select(
+                                options=facility_options,
+                                value=initial_facility_types,
+                                multiple=True,
+                                label="Facility types",
+                            ).props("dense outlined")
+                            ui.label(
+                                "An empty facility selection includes the study area's "
+                                "configured categories."
+                                if configuration.facility_categories
+                                else "An empty facility selection includes all mapped "
+                                "dataset categories."
+                            ).classes("quality-copy")
+
+                            if persisted.summary is not None:
+                                persisted_thresholds = ", ".join(
+                                    str(value) for value in persisted.thresholds
+                                )
+                                persisted_facilities = (
+                                    ", ".join(persisted.facility_types)
+                                    or (
+                                        ", ".join(configuration.facility_categories)
+                                        if configuration.facility_categories
+                                        else "all mapped dataset categories"
+                                    )
+                                )
+                                ui.label(
+                                    "Persisted analysis parameters: "
+                                    f"{persisted_thresholds} minutes · "
+                                    f"{persisted_facilities}."
+                                ).classes("accessibility-analysis-context")
+                            else:
+                                ui.label(
+                                    persisted.issue
+                                    or "No persisted analysis parameters are available."
+                                ).classes("accessibility-analysis-context")
+                            pending_changes = (
+                                ui.label("")
+                                .props('role="status" aria-live="polite"')
+                                .classes("accessibility-pending")
+                            )
+                            kpi_value_setters: dict[str, Callable[[str], object]] = {}
+                            kpi_label_setters: dict[str, Callable[[str], object]] = {}
+                            displayed_threshold = {"value": initial_threshold}
+
+                            def update_kpis(threshold: int) -> bool:
+                                if persisted.summary is None:
+                                    return False
+                                row = _coverage_row(persisted.summary, threshold)
+                                if row is None:
+                                    return False
+                                coverage = _format_summary_number(
+                                    row.get("coverage_percent"),
+                                    1,
+                                )
+                                mean_seconds = row.get("weighted_mean_travel_time_s")
+                                mean_time = (
+                                    f"{float(mean_seconds) / 60:.1f} min"
+                                    if isinstance(mean_seconds, (int, float))
+                                    and not isinstance(mean_seconds, bool)
+                                    and math.isfinite(float(mean_seconds))
+                                    else "Unavailable"
+                                )
+                                values = {
+                                    "population": _format_summary_number(
+                                        persisted.summary.get("total_valid_population")
+                                    ),
+                                    "facilities": _format_summary_number(
+                                        persisted.summary.get("selected_mapped_facility_count")
+                                    ),
+                                    "coverage": (
+                                        f"{coverage}%" if coverage != "Unavailable" else coverage
+                                    ),
+                                    "mean_time": mean_time,
+                                }
+                                for key, value in values.items():
+                                    if key in kpi_value_setters:
+                                        kpi_value_setters[key](value)
+                                if "coverage" in kpi_label_setters:
+                                    kpi_label_setters["coverage"](f"{threshold}-minute coverage")
+                                if "mean_time" in kpi_label_setters:
+                                    kpi_label_setters["mean_time"](
+                                        f"Mean travel time ({threshold}-minute threshold)"
+                                    )
+                                displayed_threshold["value"] = threshold
+                                return True
+
+                            def refresh_pending_state() -> None:
+                                if persisted.summary is None:
+                                    pending_changes.set_text(
+                                        "Selector changes do not run analysis; "
+                                        "no current persisted KPIs are available."
+                                    )
+                                    return
+                                selected_threshold = int(threshold_select.value)
+                                selected_facilities = _selected_facility_types(
+                                    facility_filter.value
+                                )
+                                applied = _persisted_parameters_match(
+                                    persisted,
+                                    selected_threshold,
+                                    selected_facilities,
+                                )
+                                if applied and update_kpis(selected_threshold):
+                                    pending_changes.set_text(
+                                        "Selected values are covered by the persisted "
+                                        "analysis; no new analysis is needed."
+                                    )
+                                else:
+                                    pending_changes.set_text(
+                                        "Unapplied selector changes. KPIs still show "
+                                        f"the persisted {displayed_threshold['value']}-minute "
+                                        "result until you run a new analysis."
+                                    )
+
+                            threshold_select.on_value_change(lambda _: refresh_pending_state())
+                            facility_filter.on_value_change(lambda _: refresh_pending_state())
+
+                            analysis_feedback = (
+                                ui.label("")
+                                .props('role="status" aria-live="polite"')
+                                .classes("accessibility-analysis-context")
+                            )
+                            run_button = (
+                                ui.button(
+                                    "Run analysis",
+                                    icon="route",
+                                )
+                                .props("no-caps unelevated")
+                                .classes("action-primary-button")
+                            )
+                            analysis_running = False
+
+                            async def run_analysis() -> None:
+                                nonlocal analysis_running
+                                if analysis_running:
+                                    return
+                                try:
+                                    selected_threshold, selected_facilities = (
+                                        _validate_accessibility_run_parameters(
+                                            threshold_select.value,
+                                            facility_filter.value,
+                                            tuple(thresholds),
+                                            set(facility_options),
+                                        )
+                                    )
+                                except ValueError as error:
+                                    analysis_feedback.set_text(str(error))
+                                    ui.notify(str(error), type="negative")
+                                    return
+
+                                analysis_running = True
+                                run_button.disable()
+                                run_button.set_text("Running analysis…")
+                                run_button.props("loading")
+                                analysis_feedback.set_text(
+                                    "Running accessibility analysis. This may take a few minutes."
+                                )
+                                ui.notify("Accessibility analysis started.", type="info")
+                                analysis_stage = "service execution"
+                                try:
+                                    summary = await asyncio.to_thread(
+                                        run_accessibility,
+                                        selected_id,
+                                        str(directory),
+                                        (selected_threshold,),
+                                        selected_facilities,
+                                    )
+                                    analysis_stage = "summary persistence"
+                                    (directory / "accessibility-summary.json").write_text(
+                                        json.dumps(summary, indent=2),
+                                        encoding="utf-8",
+                                    )
+                                except (OSError, TypeError, ValueError, RuntimeError):
+                                    logger.exception(
+                                        "Accessibility analysis failed: stage=%s "
+                                        "study_area_id=%s threshold_minutes=%s "
+                                        "facility_types=%s",
+                                        analysis_stage,
+                                        selected_id,
+                                        selected_threshold,
+                                        ",".join(selected_facilities) or "all",
+                                    )
+                                    message = (
+                                        "Analysis failed. Verify the study-area datasets "
+                                        "are complete and readable, then retry."
+                                    )
+                                    analysis_feedback.set_text(message)
+                                    ui.notify(
+                                        message,
+                                        type="negative",
+                                    )
+                                    return
+                                finally:
+                                    analysis_running = False
+                                    run_button.enable()
+                                    run_button.set_text("Run analysis")
+                                    run_button.props(remove="loading")
+                                analysis_feedback.set_text(
+                                    "Analysis complete. Refreshing persisted results."
+                                )
+                                ui.notify("Accessibility analysis complete.", type="positive")
+                                ui.navigate.reload()
+
+                            run_button.on_click(run_analysis)
+
+                            summary = persisted.summary
+                            if summary is not None:
+                                coverage_rows_value = summary.get("coverage")
+                                coverage_rows = (
+                                    [
+                                        cast(dict[str, object], row)
+                                        for row in coverage_rows_value
+                                        if isinstance(row, dict)
+                                    ]
+                                    if isinstance(coverage_rows_value, list)
+                                    else []
+                                )
+                                displayed = (
+                                    30
+                                    if 30 in persisted.thresholds
+                                    else (
+                                        persisted.thresholds[0]
+                                        if persisted.thresholds
+                                        else initial_threshold
+                                    )
+                                )
+                                if not update_kpis(displayed):
+                                    render_empty_state(
+                                        "Persisted coverage summary unavailable.",
+                                        "The saved analysis has no coverage row for "
+                                        "its recorded threshold.",
+                                    )
+                                else:
+                                    with ui.element("div").classes("accessibility-kpis"):
+                                        for key, label in (
+                                            ("population", "Total population"),
+                                            ("facilities", "Mapped facilities"),
+                                            (
+                                                "coverage",
+                                                f"{displayed}-minute coverage",
+                                            ),
+                                            (
+                                                "mean_time",
+                                                "Mean travel time",
+                                            ),
+                                        ):
+                                            with ui.element("div").classes("accessibility-kpi"):
+                                                label_element = ui.label(label).classes(
+                                                    "quality-copy"
+                                                )
+                                                value_element = ui.label("Unavailable").classes(
+                                                    "accessibility-kpi-value"
+                                                )
+                                                kpi_label_setters[key] = label_element.set_text
+                                                kpi_value_setters[key] = value_element.set_text
+                                    refresh_pending_state()
+
+                                    with ui.element("div").classes("accessibility-layout"):
+                                        boundary_geojson, facilities, center, boundary_notice = (
+                                            _load_accessibility_map_data(directory)
+                                        )
+                                        if center is None:
+                                            ui.label(
+                                                "Accessibility map unavailable because "
+                                                "no valid boundary or facility locations "
+                                                "could be loaded."
+                                            ).classes("quality-copy")
+                                        else:
+                                            map_widget = ui.leaflet(
+                                                center=center,
+                                                zoom=8,
+                                            ).classes("accessibility-map")
+                                            map_widget.run_map_method(
+                                                "scrollWheelZoom.disable",
+                                            )
+                                            _add_accessibility_map_layers(
+                                                map_widget,
+                                                boundary_geojson,
+                                                facilities,
+                                            )
+                                        if boundary_notice is not None:
+                                            ui.label(boundary_notice).classes("quality-copy")
+
+                                        with ui.element("section").classes("quality-panel"):
+                                            ui.label("Persisted coverage thresholds").classes(
+                                                "quality-heading"
+                                            )
+                                            for row in coverage_rows:
+                                                threshold_value = row.get("threshold_min")
+                                                coverage_value = _format_summary_number(
+                                                    row.get("coverage_percent"),
+                                                    1,
+                                                )
+                                                with ui.element("div").classes("quality-row"):
+                                                    ui.label(f"{threshold_value} minutes").classes(
+                                                        "quality-dataset"
+                                                    )
+                                                    ui.label(
+                                                        f"{coverage_value}% covered"
+                                                        if coverage_value != "Unavailable"
+                                                        else coverage_value
+                                                    ).classes("quality-copy")
+                            else:
+                                render_empty_state(
+                                    (
+                                        "Stored accessibility analysis is stale or lacks "
+                                        "provenance."
+                                        if persisted.stale
+                                        else "No current accessibility analysis available."
+                                    ),
+                                    (
+                                        persisted.issue
+                                        if persisted.issue
+                                        else "Run analysis explicitly after selecting parameters."
+                                    ),
+                                )
 
     @ui.page("/priority")
     def priority_page(
@@ -858,13 +1788,31 @@ def register_pages() -> None:
         threshold_minutes: int = 30,
     ) -> None:
         apply_theme()
-        areas = list_study_areas()
+        readiness = _load_readiness_snapshot()
+        areas = readiness.study_areas
         options = {area.study_area_id: area.study_area_id for area in areas}
-        selected_id = (
-            study_area_id
-            if study_area_id in options
-            else (areas[0].study_area_id if areas else None)
+        selected_area = (
+            next(
+                (area for area in areas if area.study_area_id == study_area_id),
+                None,
+            )
+            if study_area_id is not None
+            else select_default_study_area(
+                areas,
+                readiness.catalog_records,
+                get_settings().preferred_real_pilot_study_area_id,
+            )
         )
+        selected_id = selected_area.study_area_id if selected_area is not None else None
+        selected_classification = (
+            study_area_classification_label(
+                selected_id,
+                readiness.catalog_records,
+            )
+            if selected_id is not None
+            else "Data classification unavailable"
+        )
+        invalid_requested_area = study_area_id is not None and selected_area is None
         thresholds = (15, 30, 45, 60, 90, 120)
         selected_threshold = threshold_minutes if threshold_minutes in thresholds else 30
         navigation_toggled = False
@@ -944,6 +1892,26 @@ def register_pages() -> None:
                                             "aria-hidden=true"
                                         )
                                         ui.label(label).classes("workspace-nav-label")
+                                elif label == "Health Map":
+                                    with (
+                                        ui.link(target="/map")
+                                        .props('aria-label="Health Map"')
+                                        .classes("workspace-nav-link")
+                                    ):
+                                        ui.icon(icon).classes("workspace-nav-icon").props(
+                                            "aria-hidden=true"
+                                        )
+                                        ui.label(label).classes("workspace-nav-label")
+                                elif label == "Resource Planning":
+                                    with (
+                                        ui.link(target="/resource-planning")
+                                        .props('aria-label="Resource Planning"')
+                                        .classes("workspace-nav-link")
+                                    ):
+                                        ui.icon(icon).classes("workspace-nav-icon").props(
+                                            "aria-hidden=true"
+                                        )
+                                        ui.label(label).classes("workspace-nav-label")
                                 elif is_active:
                                     with (
                                         ui.link(target="/workspace")
@@ -995,6 +1963,7 @@ def register_pages() -> None:
                                     selected_threshold,
                                 ),
                             ).props("dense outlined").classes("data-study-selector")
+                        if selected_id is not None:
                             ui.select(
                                 {value: f"{value} minutes" for value in thresholds},
                                 value=selected_threshold,
@@ -1005,19 +1974,46 @@ def register_pages() -> None:
                                 ),
                             ).props("dense outlined").classes("priority-threshold")
 
-                    if selected_id is None:
+                    if readiness.metadata_unavailable:
                         render_empty_state(
-                            "No study areas available.",
-                            "Configure a study area and validate its required datasets first.",
+                            "Study-area metadata unavailable.",
+                            "A study area cannot be selected until its metadata is readable.",
+                        )
+                    elif invalid_requested_area:
+                        render_empty_state(
+                            "Requested study area is not configured.",
+                            "Choose a configured study area to view its persisted "
+                            "screening results.",
+                        )
+                    elif selected_area is None or selected_id is None:
+                        render_empty_state(
+                            "No eligible study area is available.",
+                            "Configure a non-unavailable study area with validated catalog data.",
+                        )
+                    elif selected_area.data_availability == DataAvailability.UNAVAILABLE:
+                        ui.label(f"Study area · {selected_id} · {selected_classification}").classes(
+                            "priority-study-context"
+                        )
+                        render_empty_state(
+                            "Selected study area is unavailable.",
+                            "No persisted screening results are displayed for an unavailable area.",
                         )
                     else:
-                        readiness = get_equity_status(selected_id)
-                        if readiness["status"] != "ready":
+                        ui.label(f"Study area · {selected_id} · {selected_classification}").classes(
+                            "priority-study-context"
+                        )
+                        equity_readiness = get_equity_status(selected_id)
+                        if equity_readiness["status"] != "ready":
                             with ui.element("section").classes("priority-notice"):
                                 ui.label(
-                                    str(readiness.get("reason", "Results are unavailable."))
+                                    str(
+                                        equity_readiness.get(
+                                            "reason",
+                                            "Results are unavailable.",
+                                        )
+                                    )
                                 ).classes("priority-notice-copy")
-                                if readiness.get("reason") == (
+                                if equity_readiness.get("reason") == (
                                     "Run the accessibility analysis to persist cell-level results."
                                 ):
 
@@ -1347,9 +2343,7 @@ def register_pages() -> None:
                                     dict[str, object],
                                     summary["data_quality"],
                                 )
-                                out_of_area_population = quality.get(
-                                    "out_of_area_population"
-                                )
+                                out_of_area_population = quality.get("out_of_area_population")
                                 out_of_area_population_label = (
                                     f"{out_of_area_population:,.1f}"
                                     if isinstance(out_of_area_population, (int, float))
@@ -1366,7 +2360,7 @@ def register_pages() -> None:
                                             (
                                                 "Source classification",
                                                 str(
-                                                    readiness.get(
+                                                    equity_readiness.get(
                                                         "data_classification",
                                                         "Unknown",
                                                     )
@@ -1486,6 +2480,7 @@ def register_pages() -> None:
 
     @ui.page("/status")
     def technical_status_page() -> None:
+        readiness = _load_readiness_snapshot()
         settings = get_settings()
         apply_theme()
         with ui.element("header").classes("diagnostics-header"):
@@ -1495,7 +2490,7 @@ def register_pages() -> None:
         with ui.element("main").classes("diagnostics-main"):
             render_page_heading(
                 "Technical status",
-                "Application diagnostics; no health datasets are connected.",
+                "Application liveness and catalog readiness are reported separately.",
             )
             with ui.element("div").classes("diagnostics-table"):
                 _render_diagnostics_row(
@@ -1506,9 +2501,10 @@ def register_pages() -> None:
                 )
                 _render_diagnostics_row(
                     "API liveness",
-                    "GET /api/health confirms this process can respond.",
-                    "Available",
-                    "available",
+                    "GET /api/health reports process liveness only; it does not "
+                    "check data readiness.",
+                    "Check separately",
+                    "neutral",
                 )
                 _render_diagnostics_row(
                     "Runtime environment",
@@ -1517,22 +2513,80 @@ def register_pages() -> None:
                     "available",
                 )
                 _render_diagnostics_row(
-                    "Validated study areas",
-                    "None configured. No country or region is represented as operational.",
-                    "None available",
+                    "Configured study areas",
+                    (
+                        "Study-area configuration records."
+                        if readiness.status is not None
+                        else "Metadata could not be read; count is unavailable."
+                    ),
+                    (
+                        str(readiness.status.study_area_count)
+                        if readiness.status is not None
+                        else "Unavailable"
+                    ),
                     "neutral",
                 )
                 _render_diagnostics_row(
-                    "Data connections",
-                    "No real or synthetic health, population, or geographic datasets are loaded.",
-                    "None connected",
+                    "Validated catalog datasets",
+                    (
+                        "Catalog validation is not confirmation of operational service or capacity."
+                        if readiness.status is not None
+                        else "Metadata could not be read; count is unavailable."
+                    ),
+                    (
+                        f"{readiness.status.validated_dataset_count} of "
+                        f"{readiness.status.dataset_count}"
+                        if readiness.status is not None
+                        else "Unavailable"
+                    ),
                     "neutral",
                 )
                 _render_diagnostics_row(
-                    "Analysis and planning modules",
-                    "Accessibility, prioritization, resource planning, and reporting.",
-                    "Planned",
-                    "planned",
+                    "Real datasets",
+                    "Catalog records classified as real; source limitations still apply.",
+                    (
+                        str(readiness.status.real_dataset_count)
+                        if readiness.status is not None
+                        else "Unavailable"
+                    ),
+                    "neutral",
+                )
+                _render_diagnostics_row(
+                    "Synthetic datasets",
+                    "Fictional demonstration records; not for real-world planning.",
+                    (
+                        str(readiness.status.synthetic_dataset_count)
+                        if readiness.status is not None
+                        else "Unavailable"
+                    ),
+                    "neutral",
+                )
+                _render_diagnostics_row(
+                    "Data readiness",
+                    _readiness_summary(readiness),
+                    _readiness_state(readiness),
+                    "neutral",
+                )
+                _render_diagnostics_row(
+                    "Accessibility Analysis",
+                    "Modeled travel-time analysis; requires suitable inputs and does "
+                    "not verify service availability.",
+                    "Implemented; input-dependent",
+                    "neutral",
+                )
+                _render_diagnostics_row(
+                    "Priority Intelligence",
+                    "Population-cell access screening; requires current persisted "
+                    "accessibility results.",
+                    "Implemented; input-dependent",
+                    "neutral",
+                )
+                _render_diagnostics_row(
+                    "Resource Planning",
+                    "Optimization over compatible persisted artifacts; selected sites "
+                    "are hypothetical.",
+                    "Implemented; input-dependent",
+                    "neutral",
                 )
                 _render_diagnostics_row(
                     "Authentication and clinical workflows",
@@ -1542,6 +2596,9 @@ def register_pages() -> None:
                 )
             with ui.row().classes("diagnostics-actions"):
                 ui.link("Check API liveness", "/api/health").classes("action-link action-secondary")
+
+    register_health_map_page()
+    register_resource_planning_page()
 
 
 def _render_diagnostics_row(

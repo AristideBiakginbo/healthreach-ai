@@ -11,13 +11,16 @@ treatment, or clinical decision system, and it is not specific to any country.
 
 The application currently provides:
 
-- A public landing page and an empty, responsive planning workspace.
+- A public landing page and responsive planning workspace with catalog-backed
+  study-area context and technical diagnostics.
 - A FastAPI `GET /api/health` liveness endpoint.
 - A separate technical diagnostics page at `/status`.
 - A reusable `StudyArea` configuration model and study-area-isolated dataset
   catalog.
 - Modeled accessibility and cell-level access-priority screening for study
   areas with persisted analysis outputs.
+- A Phase 5A candidate-generation and sparse directed-routing foundation
+  with a standalone Phase 5B.1 maximum-coverage solver.
 
 The Azilal pilot has cataloged boundary, population, mapped facility, and road
 inputs. Its outputs are modeled planning estimates; they do not prove actual
@@ -27,6 +30,13 @@ It is not a weighted health-equity index, clinical risk, or proof of lack of
 healthcare access. Administrative comparisons are unavailable when only the
 study-area boundary polygon is present.
 
+Phase 5A adds reproducible, hypothetical road-associated candidate sets and
+sparse candidate-to-demand routing. Phase 5B.1 adds a deterministic MCLP-style
+solver over those persisted artifacts, exposed through the Resource Planning
+page and optimization API. Solver execution requires an explicit user action
+and compatible persisted inputs. Candidate locations do not have verified
+parking, land access, ownership, permissions, safety, or operational feasibility.
+
 An offline synthetic pipeline is implemented for testing. It creates clearly
 fictional administrative, population, facility, settlement, and road datasets
 under a dedicated study-area namespace. Synthetic outputs remain separate from
@@ -34,7 +44,9 @@ real study-area outputs and are not real-world coverage estimates.
 
 The `/data` Data Explorer shows the persisted catalog and quality reports for
 actual pipeline outputs. It also supports importing local CSV or GeoJSON data.
-Imported data remains unvalidated until explicitly checked. Read-only API
+Imports are cataloged as downloaded and not assessed; no generic imported-data
+validation action is currently available, so ingestion alone never marks them
+validated. Read-only API
 endpoints expose `/api/study-areas`, `/api/data/catalog`, `/api/data/status`,
 `/api/data/quality`, and `/api/equity/status`, `/summary`, `/results`, and
 `/sensitivity`.
@@ -74,6 +86,11 @@ Copy-Item .env.example .env
 
 `.env` is local-only and ignored by Git. Do not put credentials, personal
 health information, or other sensitive data in this project.
+`PREFERRED_REAL_PILOT_STUDY_AREA_ID` can optionally identify the preferred
+default real pilot. It is honored only when the study area is eligible and has
+validated real catalog data; otherwise, the application selects a deterministic
+eligible fallback. The selected area's real, synthetic, or mixed classification
+is shown in the workspace.
 
 ## Run locally
 
@@ -115,6 +132,28 @@ Intersecting raster cells retain their source population values without
 fractional area weighting; validate that boundary-cell allocation assumption
 for each raster. GeoJSON demand features outside the study boundary are
 excluded and reported in data-quality metadata.
+
+## Phase 5A candidate and Phase 5B.1 solver foundation
+
+The `app/optimization/` package captures an explicitly selected persisted
+accessibility analysis, creates deterministic population-weighted medoid
+candidates, and stores sparse candidate-to-demand travel-time relations below
+`data/processed/<study-area-id>/optimization/`. These artifacts are separate
+from Phase 3 accessibility and Phase 4 screening outputs. Graph coordinates
+are normalized to WGS84 only from an explicit CRS; metric snapping and
+clustering use the configured study-area projected CRS.
+
+No candidate-pool size or spacing default is asserted without benchmarking.
+The standalone solver maximizes newly covered modeled population subject to
+an at-most-`p` site limit and a travel-time threshold. It rejects incomplete
+routing for any eligible candidate and thresholds below the candidate set's
+generation threshold, where the sparse demand universe would be incomplete.
+Results are checksummed, immutable artifacts under
+`data/processed/<study-area-id>/optimization/solutions/`. The Resource Planning
+page exposes input discovery, scenario validation, explicit solver execution,
+and persisted-solution retrieval. See
+[docs/optimization-methodology.md](docs/optimization-methodology.md) for the
+mathematical formulation, provenance, and limitations.
 
 Open <http://127.0.0.1:8080>. The API liveness response is available at
 <http://127.0.0.1:8080/api/health>; the planning workspace is at
@@ -197,7 +236,8 @@ project-source check, not a measure of repository file count.
 
 See [docs/architecture.md](docs/architecture.md) for the modular-monolith and
 global-first boundaries, [docs/data-sources.md](docs/data-sources.md) for data
-provenance principles, and [docs/design-system.md](docs/design-system.md) for
+provenance principles, [docs/optimization-methodology.md](docs/optimization-methodology.md)
+for Phase 5A contracts, and [docs/design-system.md](docs/design-system.md) for
 the product UI conventions. Development and contribution guidance is in
 [CONTRIBUTING.md](CONTRIBUTING.md); security guidance is in
 [SECURITY.md](SECURITY.md).

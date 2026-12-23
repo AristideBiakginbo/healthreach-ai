@@ -134,6 +134,43 @@ study area or that its data is suitable for a particular analysis. Check the
 specific product and terms before use. National, regional, and documented
 local imports should be supported through separate adapters when appropriate.
 
+## Phase 5A candidate and routing provenance
+
+Phase 5A reuses a specifically identified persisted Phase 3 analysis; it does
+not rerun accessibility or replace its summary or cell outputs. The initial
+Azilal baseline is analysis
+`903d2fe3b226391c4d92effa`, selecting 10 mapped hospitals from 56 mapped OSM
+healthcare features. These mapped features have no verified capacity or
+operational status and are not automatically treated as candidate sites.
+Baseline snapshots preserve the analysis ID, selected facility types,
+parameters, source checksums, cell-output checksum, analysis timestamp, road
+source CRS, and metric CRS.
+
+Optimization artifacts are stored separately under
+`data/processed/<study-area-id>/optimization/`. Candidate GeoParquet contains
+the snapped road-node point when eligible and anchor-cell coordinates;
+support and demand tables use stable cell IDs without duplicating cell
+geometries. Sparse routing Parquet contains only reachable pairs. The
+candidate status table and relation manifest distinguish completed routing
+from uncomputed pairs; no absent sparse row is treated as a zero-time route.
+Every artifact records the baseline identity, source checksums, CRS contract,
+parameters, algorithm version, and creation time.
+
+Graph node coordinates are normalized to EPSG:4326 from a recognized
+GraphML CRS or the declared road dataset CRS. Unknown or conflicting CRS is
+rejected. The configured study-area projected CRS must use metres for
+snapping and clustering. Projected source graph coordinates are transformed
+for node location only; directed edges, lengths, and travel-time weights keep
+their established Phase 3 meaning.
+
+Candidates are hypothetical road-associated medoid points selected from
+positive-population demand cells not demonstrated within the chosen baseline
+threshold. Unsnapped cells remain in exclusion counts and are not routable.
+Candidate-to-demand routing uses reversed directed edges to represent travel
+from demand toward the proposed site, with candidate and demand connector
+times recorded separately. It does not verify parking, access rights,
+ownership, permission, safety, or mobile-clinic operating conditions.
+
 ## Study-area data requirements
 
 Before representing a study area as validated, document:

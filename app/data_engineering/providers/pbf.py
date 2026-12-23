@@ -236,6 +236,7 @@ def extract_driving_network(
         nodes=True,
     )
     graph = nx.MultiDiGraph()
+    graph.graph["crs"] = "EPSG:4326"
     for row in nodes.itertuples():
         node_id = getattr(row, "node_id", getattr(row, "id", None))
         if node_id is None:

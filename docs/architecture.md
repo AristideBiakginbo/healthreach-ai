@@ -13,15 +13,25 @@ app/
   config.py               Environment-based runtime settings
   api/
     health.py             Liveness route
-    schemas.py            Typed API response
+  data.py               Data catalog endpoints
+  equity.py             Equity screening endpoints
+  optimization.py       Optimization input, validation, execution, and retrieval
+  schemas.py            Typed API request and response contracts
   domain/
     study_area.py         Country-independent study area configuration
   equity/
     schemas.py            Status and population-component contracts
     indicators.py         Access-priority and sensitivity calculations
     service.py            Study-area-scoped persisted-result access
-  api/
-    equity.py             Equity screening endpoints
+  optimization/
+    baseline.py           Explicit persisted-analysis selection and snapshot
+    candidates.py         Deterministic weighted-medoid candidate generation
+    routing.py            Sparse directed candidate-to-demand routing
+    schemas.py            Typed baseline, candidate, and sparse-route contracts
+    service.py            Baseline-aware cached graph orchestration
+    storage.py            Checksummed optimization artifact persistence
+    solver.py              Deterministic MCLP solver
+    solution_storage.py    Immutable checksummed solution persistence
   ui/
     copy.py               Shared product identity and navigation copy
     pages.py              Landing, empty workspace, and diagnostics
@@ -35,8 +45,7 @@ scripts/
 
 The `app/data_engineering/` package implements local, study-area-scoped
 metadata, schemas, validation, catalog persistence, provider adapters, and an
-offline synthetic pipeline. It does not implement accessibility scoring,
-optimization, or AI planning.
+offline synthetic pipeline.
 
 Data is isolated by a validated study-area namespace. Persistent JSON metadata
 is stored below `data/metadata/`; processed outputs below
@@ -47,8 +56,9 @@ The synthetic pipeline is deterministic and does not replace real provider
 results. Provider adapters are candidates and external downloads remain
 unvalidated until catalog and quality checks are complete.
 
-`GET /api/health` is a liveness signal only. There is no database, external
-service integration, health dataset, or readiness aggregation.
+`GET /api/health` is a liveness signal only. The UI's data-readiness status is
+derived separately from local study-area metadata and the dataset catalog.
+There is no database, external service integration, or health dataset.
 
 ## Phase 3 geospatial boundary
 
@@ -81,6 +91,58 @@ comparable administrative or custom polygons, but must validate their
 provenance, spatial coverage, and population completeness before reporting
 between-area rankings.
 
+## Phase 5A candidate and routing foundation
+
+`app/optimization/` is separate from accessibility and equity calculations.
+It requires an explicit baseline analysis ID, validates source checksums, and
+snapshots cell-level GeoParquet output under the optimization artifact
+namespace. A later Phase 3 run cannot silently substitute a different facility
+selection for an already captured baseline.
+
+Road graph coordinates are normalized to WGS84 from the GraphML CRS or an
+explicit road-catalog CRS. Unknown or conflicting CRS values are rejected.
+Distances, medoid clustering, and candidate snapping use the study area's
+configured projected metric CRS. Existing edge lengths and directionality are
+preserved while supported OSMnx edge fields are mapped onto the Phase 3
+travel-time contract.
+
+Candidate generation considers positive-population cells not demonstrated
+within the selected baseline threshold. Unsnapped cells are excluded from
+routable candidates but reported with their population. Population-weighted
+k-medoids select existing demand cells; their locations are snapped to road
+nodes, duplicate nodes are marked ineligible, and optional minimum spacing is
+an explicit recorded parameter. There is no default candidate-pool size or
+spacing rule.
+
+Candidate-to-demand routing preserves Phase 3 demand-to-facility semantics by
+starting Dijkstra at each candidate on the reversed directed graph. Candidate
+and demand connector times are added to network travel time. Only reachable
+pairs are stored; each candidate also receives a complete, uncomputed, or
+ineligible status so an absent sparse row is never interpreted as zero or
+assumed unreachable without completed routing.
+
+Candidate geometry, support-cell relations, and sparse route relations use
+GeoParquet/Parquet artifacts below
+`data/processed/<study-area-id>/optimization/`. Manifests record baseline and
+source identity, checksums, CRS, parameters, algorithm versions, and
+timestamps. Phase 5B.1 adds a standalone MCLP solver over validated baseline,
+candidate, and sparse-routing artifacts. It persists immutable checksummed
+solutions below the study-area optimization namespace. Phase 5B.2 exposes
+`GET /api/optimization/inputs`, `POST /api/optimization/validate`,
+`POST /api/optimization/solve`, and
+`GET /api/optimization/solutions/{solution_id}`. Solving runs only on an
+explicit request; startup and page loading do not trigger optimization.
+Responses omit filesystem paths, and persisted solutions are checked against
+their stored checksums and current source provenance on retrieval. The API adds
+no authentication or authorization; deployments exposed beyond a trusted
+environment should apply appropriate access controls and resource limits.
+Phase 5B.3 adds the `/resource-planning` workspace, which uses these endpoints
+for compatible input discovery, validation, explicit execution, and persisted
+solution retrieval. A solution ID in the page URL allows a saved result to be
+reopened; no solution-history listing is implied. Candidate points do not
+establish land access, safety, permission, parking, ownership, or operational
+feasibility.
+
 ## Global-first study areas
 
 `app/domain/study_area.py` defines a reusable `StudyArea` configuration with:
@@ -97,7 +159,9 @@ The model validates code format, coordinate ranges, timezone names, and
 positive accessibility thresholds. It does not confirm that a country code is
 assigned, that a boundary or CRS is appropriate, or that a dataset is present
 or valid. Those checks belong to future source-catalog and study-area
-validation workflows. No study area is configured or operational now.
+validation workflows. Configured study areas may have different availability
+states; validation does not establish operational facilities or service
+readiness.
 
 Country-specific boundaries and source metadata belong in separate study-area
 configuration, not in reusable analytical algorithms. Future analysis should
@@ -107,11 +171,10 @@ clinical or regulatory standards.
 
 ## Future capability boundaries
 
-Future work may add provider adapters, data engineering, geospatial
-intelligence, accessibility, health equity, optimization, simulation,
-AI-assisted planning, and impact evaluation and reporting. These are not
-implemented services. Do not build a global-scale ingestion pipeline or
-worldwide dataset for the hackathon; validate a bounded study area first.
+Future work may add scenario comparisons, simulation, AI-assisted planning,
+and impact evaluation and reporting. These are not implemented services. Do
+not build a global-scale ingestion pipeline or worldwide dataset for the
+hackathon; validate a bounded study area first.
 
 ## Decision-support safeguards
 

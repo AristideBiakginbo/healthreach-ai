@@ -22,6 +22,7 @@ class Settings(BaseSettings):
     host: str = "127.0.0.1"
     port: int = 8080
     reload: bool = False
+    preferred_real_pilot_study_area_id: str | None = None
 
 
 @lru_cache

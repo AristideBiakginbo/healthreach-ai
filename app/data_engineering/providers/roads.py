@@ -4,9 +4,11 @@ from pathlib import Path
 
 import networkx as nx
 import osmnx as ox
-from pyproj import Transformer
+from pyproj import CRS, Transformer
 from shapely.geometry import Polygon
 from shapely.ops import transform
+
+from app.geospatial.network import parse_speed_limit
 
 
 def fetch_osm_road_network(
@@ -53,6 +55,17 @@ def fetch_osm_road_network(
         retain_all=True,
     )
     graph = ox.project_graph(graph)
+    graph.graph["crs"] = CRS.from_user_input(graph.graph["crs"]).to_string()
+    for _, _, _, data in graph.edges(keys=True, data=True):
+        if "length_m" not in data and "length" in data:
+            data["length_m"] = float(data["length"])
+        if "road_type" not in data and "highway" in data:
+            road_type = data["highway"]
+            if isinstance(road_type, (list, tuple, set)):
+                road_type = sorted(str(value) for value in road_type)[0]
+            data["road_type"] = str(road_type)
+        if "speed_kmh" not in data:
+            data["speed_kmh"] = parse_speed_limit(data.get("maxspeed"))
     output = Path(destination)
     output.parent.mkdir(parents=True, exist_ok=True)
     ox.save_graphml(graph, filepath=output)

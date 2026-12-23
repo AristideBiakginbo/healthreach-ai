@@ -21,8 +21,9 @@
   KPIs, maps, rankings, coverage claims, or charts that look operational.
 - Keep public product positioning separate from the application workspace and
   from technical diagnostics.
-- At present, the workspace uses a truthful empty state because no study areas
-  or datasets are validated.
+- Derive study-area and dataset availability from the persisted registry and
+  catalog. Distinguish real and synthetic records, and never equate catalog
+  validation with operational facility status or service capacity.
 
 ## Color tokens
 
@@ -75,6 +76,10 @@ motion.
 - The product workspace uses a collapsible left navigation, compact top bar,
   breadcrumb where useful, a consistent page heading, contextual controls,
   and a responsive main area.
+- The Overview page is the selected area's territorial context: show only
+  catalog-backed readiness and classification, validated persisted map layers,
+  and concise navigation to implemented modules. Keep detailed analytics on
+  their own pages.
 - The study-area selector must remain clearly unavailable until at least one
   study area and its required data are validated.
 - Keep planned navigation visibly and accessibly disabled; do not link to

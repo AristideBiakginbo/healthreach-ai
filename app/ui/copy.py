@@ -5,7 +5,13 @@ BRAND_NAME = "HealthReach"
 TAGLINE = "Bring healthcare closer to everyone."
 
 WORKSPACE_NAVIGATION_GROUPS = (
-    ("WORKSPACE", (("Overview", "space_dashboard", True),)),
+    (
+        "WORKSPACE",
+        (
+            ("Overview", "space_dashboard", True),
+            ("Health Map", "map", False),
+        ),
+    ),
     (
         "PLANNING",
         (

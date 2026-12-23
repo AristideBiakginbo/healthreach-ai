@@ -11,11 +11,20 @@ from time import perf_counter
 from typing import cast
 
 import geopandas as gpd
-from pyproj import Transformer
+from pyproj import CRS, Transformer
 
-from app.data_engineering.catalog import list_catalog, list_study_areas
+from app.data_engineering.catalog import get_study_area, list_catalog
 from app.geospatial.accessibility import compute_accessibility, coverage_summary
-from app.geospatial.network import apply_travel_times, load_graph
+from app.geospatial.configuration import (
+    AccessibilityConfiguration,
+    effective_facility_categories,
+    resolve_accessibility_configuration,
+)
+from app.geospatial.network import (
+    AuthoritativeGraphCRSDeclaration,
+    apply_travel_times,
+    load_graph,
+)
 from app.geospatial.population import (
     inspect_population_raster,
     raster_to_population_cells,
@@ -28,12 +37,20 @@ from app.geospatial.schemas import (
 )
 from app.geospatial.snapping import snap_points
 
+_CONFIGURATION_FINGERPRINT_FIELD = "configuration_fingerprint"
+
 
 def dataset_fingerprint(directory: str | Path) -> str:
     """Hash required source datasets so cached analyses invalidate safely."""
 
+    return _fingerprint_from_checksums(source_checksums(directory))
+
+
+def _fingerprint_from_checksums(checksums: dict[str, str]) -> str:
+    """Create the dataset identity from an already verified checksum set."""
+
     digest = hashlib.sha256()
-    for name, checksum in source_checksums(directory).items():
+    for name, checksum in checksums.items():
         digest.update(name.encode("utf-8"))
         digest.update(checksum.encode("ascii"))
     return digest.hexdigest()
@@ -61,8 +78,31 @@ def source_checksums(directory: str | Path) -> dict[str, str]:
     return checksums
 
 
-def accessibility_outputs_are_current(directory: str | Path) -> bool | None:
-    """Compare persisted analysis provenance to current sources; None is legacy."""
+def authoritative_road_graph_crs(
+    study_area_id: str,
+    verified_sha256: str,
+) -> AuthoritativeGraphCRSDeclaration | None:
+    """Return only a validated catalog CRS matching the graph's verified checksum."""
+
+    road_records = [
+        record
+        for record in list_catalog(study_area_id)
+        if record.dataset_id == f"{study_area_id}-roads"
+    ]
+    if len(road_records) != 1:
+        return None
+    return AuthoritativeGraphCRSDeclaration.from_catalog_record(
+        road_records[0],
+        study_area_id,
+        verified_sha256,
+    )
+
+
+def accessibility_outputs_are_current(
+    directory: str | Path,
+    configuration: AccessibilityConfiguration | None = None,
+) -> bool | None:
+    """Compare persisted source and study-area configuration provenance."""
 
     metadata_path = Path(directory) / "accessibility-analysis.json"
     if not metadata_path.is_file():
@@ -74,23 +114,195 @@ def accessibility_outputs_are_current(directory: str | Path) -> bool | None:
     if not isinstance(metadata, dict):
         return False
     saved_checksums = metadata.get("dataset_checksums")
-    return isinstance(saved_checksums, dict) and saved_checksums == source_checksums(
-        directory
+    if not isinstance(saved_checksums, dict) or saved_checksums != source_checksums(directory):
+        return False
+
+    study_area_id = metadata.get("study_area_id")
+    if not isinstance(study_area_id, str):
+        return False
+    road_graph_checksum = saved_checksums.get("roads.graphml")
+    if not isinstance(road_graph_checksum, str):
+        return False
+    try:
+        area = get_study_area(study_area_id)
+        if area is None:
+            return False
+        declaration = authoritative_road_graph_crs(
+            study_area_id,
+            road_graph_checksum,
+        )
+        current_configuration = configuration or resolve_accessibility_configuration(area)
+        parameters = metadata.get("parameters")
+        if not isinstance(parameters, dict):
+            return False
+        # Current metadata stores the fingerprint in parameters; root-level is legacy.
+        nested_fingerprint_present = (
+            _CONFIGURATION_FINGERPRINT_FIELD in parameters
+        )
+        root_fingerprint_present = (
+            _CONFIGURATION_FINGERPRINT_FIELD in metadata
+        )
+        if nested_fingerprint_present or root_fingerprint_present:
+            if nested_fingerprint_present:
+                saved_fingerprint = parameters[_CONFIGURATION_FINGERPRINT_FIELD]
+                if not _is_valid_configuration_fingerprint(saved_fingerprint):
+                    return False
+                if (
+                    root_fingerprint_present
+                    and metadata[_CONFIGURATION_FINGERPRINT_FIELD]
+                    != saved_fingerprint
+                ):
+                    return False
+            else:
+                saved_fingerprint = metadata[_CONFIGURATION_FINGERPRINT_FIELD]
+                if not _is_valid_configuration_fingerprint(saved_fingerprint):
+                    return False
+
+            if not isinstance(saved_fingerprint, str):
+                return False
+            saved_graph_crs = parameters.get("road_graph_source_crs")
+            saved_graph_provenance = parameters.get("road_graph_crs_provenance")
+            if not isinstance(saved_graph_crs, str) or not isinstance(
+                saved_graph_provenance,
+                str,
+            ):
+                return False
+            if declaration is not None and saved_graph_crs != declaration.crs:
+                return False
+            if declaration is None and saved_graph_provenance.startswith(
+                "validated_catalog:"
+            ):
+                return False
+            if saved_graph_provenance not in {
+                "embedded_graphml",
+                declaration.provenance if declaration is not None else "",
+            }:
+                return False
+            return saved_fingerprint == current_configuration.fingerprint
+        return _legacy_configuration_matches(
+            metadata,
+            Path(directory),
+            current_configuration,
+            road_graph_checksum,
+        )
+    except (OSError, RuntimeError, TypeError, ValueError):
+        return False
+
+
+def _is_valid_configuration_fingerprint(value: object) -> bool:
+    return (
+        isinstance(value, str)
+        and len(value) == 64
+        and all(character in "0123456789abcdef" for character in value)
     )
+
+
+def _legacy_configuration_matches(
+    metadata: dict[str, object],
+    directory: Path,
+    configuration: AccessibilityConfiguration,
+    road_graph_checksum: str,
+) -> bool:
+    """Keep v2 results current only when their implicit defaults still match."""
+
+    if (
+        metadata.get("algorithm_version") != "healthreach-accessibility-v2"
+        or configuration.travel_mode != "driving"
+        or configuration.road_speed_profile_source != "legacy_compatibility_profile"
+        or configuration.facility_categories
+    ):
+        return False
+    study_area_id = metadata.get("study_area_id")
+    if not isinstance(study_area_id, str) or authoritative_road_graph_crs(
+        study_area_id,
+        road_graph_checksum,
+    ) is None:
+        return False
+    parameters = metadata.get("parameters")
+    if not isinstance(parameters, dict):
+        return False
+    saved_thresholds = parameters.get("threshold_minutes")
+    saved_facility_types = parameters.get("facility_types")
+    if (
+        parameters.get("travel_mode") != "driving"
+        or not isinstance(saved_thresholds, list)
+        or not saved_thresholds
+        or not all(
+            isinstance(value, int) and not isinstance(value, bool)
+            for value in saved_thresholds
+        )
+        or not set(saved_thresholds) <= set(configuration.thresholds_minutes)
+        or not isinstance(saved_facility_types, list)
+        or not all(isinstance(value, str) for value in saved_facility_types)
+    ):
+        return False
+
+    try:
+        boundary_path = directory / "administrative.geojson"
+        boundary = gpd.read_file(boundary_path)
+        if boundary.crs is None or boundary.empty:
+            return False
+        bounds = boundary.to_crs("EPSG:4326").total_bounds
+        longitude = (float(bounds[0]) + float(bounds[2])) / 2
+        latitude = (float(bounds[1]) + float(bounds[3])) / 2
+        zone = max(1, min(60, int((longitude + 180) // 6) + 1))
+        epsg = (32600 if latitude >= 0 else 32700) + zone
+        legacy_metric_crs = CRS.from_epsg(epsg)
+        current_metric_crs = CRS.from_user_input(configuration.metric_crs)
+    except (OSError, TypeError, ValueError):
+        return False
+    return current_metric_crs.equals(legacy_metric_crs)
 
 
 def run_accessibility(
     study_area_id: str,
     study_area_directory: str | Path,
-    threshold_minutes: tuple[int, ...] = (15, 30, 45, 60, 90, 120),
+    threshold_minutes: tuple[int, ...] | None = None,
     facility_types: tuple[str, ...] = (),
     maximum_population_snap_m: float = 5000.0,
     maximum_facility_snap_m: float = 5000.0,
     connector_speed_mps: float = 1.4,
 ) -> dict[str, object]:
-    """Run analysis with bounded caching and threshold-independent reuse."""
+    """Run analysis using validated study-area settings and bounded caching."""
 
-    fingerprint = dataset_fingerprint(study_area_directory)
+    study_area = get_study_area(study_area_id)
+    if study_area is None:
+        raise ValueError(f"No configured study area matches '{study_area_id}'.")
+    configuration = resolve_accessibility_configuration(study_area)
+    selected_thresholds = (
+        configuration.thresholds_minutes
+        if threshold_minutes is None
+        else tuple(threshold_minutes)
+    )
+    if not selected_thresholds:
+        raise ValueError("Select at least one configured accessibility threshold.")
+    if len(set(selected_thresholds)) != len(selected_thresholds):
+        raise ValueError("Accessibility thresholds must be unique.")
+    if any(value not in configuration.thresholds_minutes for value in selected_thresholds):
+        available = ", ".join(str(value) for value in configuration.thresholds_minutes)
+        raise ValueError(
+            f"Requested threshold is not configured for this study area. "
+            f"Choose from: {available} minutes."
+        )
+    if len(set(facility_types)) != len(facility_types):
+        raise ValueError("Facility categories must be unique.")
+    if configuration.facility_categories and not set(facility_types) <= set(
+        configuration.facility_categories
+    ):
+        available = ", ".join(configuration.facility_categories)
+        raise ValueError(
+            f"Requested facility category is not configured for this study area. "
+            f"Choose from: {available}."
+        )
+
+    checksums = source_checksums(study_area_directory)
+    fingerprint = _fingerprint_from_checksums(checksums)
+    road_graph_sha256 = checksums.get("roads.graphml")
+    declared_road_crs = (
+        authoritative_road_graph_crs(study_area_id, road_graph_sha256)
+        if road_graph_sha256 is not None
+        else None
+    )
     core = _run_accessibility_cached(
         study_area_id,
         str(study_area_directory),
@@ -99,6 +311,8 @@ def run_accessibility(
         maximum_facility_snap_m,
         connector_speed_mps,
         fingerprint,
+        declared_road_crs,
+        configuration,
     )
     summary = dict(core)
     results = summary.pop("_accessibility_results")
@@ -121,7 +335,7 @@ def run_accessibility(
             threshold,
             unsnapped_population,
         ).model_dump(mode="json")
-        for threshold in threshold_minutes
+        for threshold in selected_thresholds
     ]
     summary["coverage"] = coverage
 
@@ -141,12 +355,16 @@ def run_accessibility(
     directory = Path(study_area_directory)
     checksums = source_checksums(directory)
     parameters = {
-        "threshold_minutes": list(threshold_minutes),
+        **configuration.as_metadata(),
+        "threshold_minutes": list(selected_thresholds),
         "facility_types": list(facility_types),
         "maximum_population_snap_m": maximum_population_snap_m,
         "maximum_facility_snap_m": maximum_facility_snap_m,
         "connector_speed_mps": connector_speed_mps,
-        "travel_mode": "driving",
+        "effective_facility_categories": summary["facility_categories"],
+        "road_graph_source_crs": summary["road_graph_source_crs"],
+        "road_graph_crs_provenance": summary["road_graph_crs_provenance"],
+        _CONFIGURATION_FINGERPRINT_FIELD: configuration.fingerprint,
         "algorithm_version": summary["algorithm_version"],
     }
     analysis_id = hashlib.sha256(
@@ -155,6 +373,9 @@ def run_accessibility(
                 "study_area_id": study_area_id,
                 "dataset_checksums": checksums,
                 "parameters": parameters,
+                _CONFIGURATION_FINGERPRINT_FIELD: parameters.get(
+                    _CONFIGURATION_FINGERPRINT_FIELD
+                ),
             },
             sort_keys=True,
         ).encode("utf-8")
@@ -163,6 +384,7 @@ def run_accessibility(
     summary["analysis_id"] = analysis_id
     summary["created_at"] = created_at
     summary["dataset_checksums"] = checksums
+    summary["analysis_parameters"] = parameters
     _persist_accessibility_outputs(
         directory,
         study_area_id,
@@ -291,8 +513,10 @@ def _run_accessibility_cached(
     maximum_facility_snap_m: float,
     connector_speed_mps: float,
     fingerprint: str,
+    declared_road_crs: AuthoritativeGraphCRSDeclaration | None,
+    configuration: AccessibilityConfiguration,
 ) -> dict[str, object]:
-    """Run a bounded, reversible accessibility analysis."""
+    """Cache route results by source files and every effective area setting."""
 
     timing: dict[str, float] = {}
     started = perf_counter()
@@ -303,21 +527,19 @@ def _run_accessibility_cached(
     graph_path = directory / "roads.graphml"
 
     graph_started = perf_counter()
-    graph = apply_travel_times(load_graph(graph_path))
+    graph = apply_travel_times(
+        load_graph(graph_path, declared_road_crs),
+        configuration.road_speed_profile,
+    )
     timing["graph_load_s"] = perf_counter() - graph_started
 
     population_started = perf_counter()
     if population_path.is_file():
-        study_area = next(
-            (item for item in list_study_areas() if item.study_area_id == study_area_id),
-            None,
-        )
-        reference_year = study_area.population_reference_year if study_area is not None else None
         cells, excluded_population = raster_to_population_cells(
             population_path,
             study_area_id,
             boundary_path,
-            reference_year,
+            configuration.population_reference_year,
         )
         population_quality = inspect_population_raster(population_path)
         population_quality["processed_positive_demand_cell_count"] = len(cells)
@@ -391,9 +613,11 @@ def _run_accessibility_cached(
             raw_year = row.get("reference_year")
             try:
                 year_value = float(raw_year)
-                reference_year = int(year_value) if math.isfinite(year_value) else None
+                source_reference_year = (
+                    int(year_value) if math.isfinite(year_value) else None
+                )
             except (TypeError, ValueError):
-                reference_year = None
+                source_reference_year = None
             cells.append(
                 PopulationDemandCell(
                     cell_id=cell_id,
@@ -401,7 +625,11 @@ def _run_accessibility_cached(
                     population=population,
                     longitude=float(point.x),
                     latitude=float(point.y),
-                    reference_year=reference_year,
+                    reference_year=(
+                        configuration.population_reference_year
+                        if configuration.population_reference_year is not None
+                        else source_reference_year
+                    ),
                     geometry_wkt=source_geometry.intersection(boundary_geometry).wkt,
                 )
             )
@@ -422,18 +650,35 @@ def _run_accessibility_cached(
     timing["population_preprocess_s"] = perf_counter() - population_started
 
     facilities = gpd.read_file(facilities_path).to_crs("EPSG:4326")
+    if "facility_type" not in facilities.columns:
+        raise ValueError(
+            "Facility dataset is missing the required facility_type category field."
+        )
+    available_categories = {
+        str(value).strip()
+        for value in facilities["facility_type"].dropna().tolist()
+        if str(value).strip()
+    }
+    configured_categories = set(configuration.facility_categories)
+    allowed_categories = set(
+        effective_facility_categories(configuration, tuple(available_categories))
+    )
+    requested_categories = set(facility_types)
+    if requested_categories and not requested_categories <= allowed_categories:
+        unknown_categories = ", ".join(sorted(requested_categories - allowed_categories))
+        raise ValueError(
+            f"Facility category is not available for this study area: {unknown_categories}."
+        )
     if facility_types:
         facilities = facilities[facilities["facility_type"].isin(facility_types)].copy()
+    elif configured_categories:
+        facilities = facilities[
+            facilities["facility_type"].isin(configured_categories)
+        ].copy()
 
-    boundary = gpd.read_file(boundary_path).to_crs("EPSG:4326")
-    bounds = boundary.total_bounds
-    longitude = (float(bounds[0]) + float(bounds[2])) / 2
-    latitude = (float(bounds[1]) + float(bounds[3])) / 2
-    zone = max(1, min(60, int((longitude + 180) // 6) + 1))
-    epsg = (32600 if latitude >= 0 else 32700) + zone
     geographic_to_projected = Transformer.from_crs(
         "EPSG:4326",
-        f"EPSG:{epsg}",
+        configuration.metric_crs,
         always_xy=True,
     )
 
@@ -532,9 +777,18 @@ def _run_accessibility_cached(
     ]
     return {
         "study_area_id": study_area_id,
-        "algorithm_version": "healthreach-accessibility-v2",
-        "travel_mode": "driving",
-        "connector_model": "distance / 1.4 m/s",
+        "algorithm_version": "healthreach-accessibility-v3",
+        "road_graph_source_crs": graph.graph["healthreach_source_crs"],
+        "road_graph_crs_provenance": graph.graph["healthreach_crs_provenance"],
+        "travel_mode": configuration.travel_mode,
+        "metric_crs": configuration.metric_crs,
+        "population_reference_year": configuration.population_reference_year,
+        "road_speed_profile_kmh": configuration.road_speed_profile,
+        "road_speed_profile_source": configuration.road_speed_profile_source,
+        "facility_categories": sorted(allowed_categories),
+        "facility_categories_source": configuration.facility_categories_source,
+        _CONFIGURATION_FINGERPRINT_FIELD: configuration.fingerprint,
+        "connector_model": f"distance / {connector_speed_mps:g} m/s",
         "maximum_population_snap_m": maximum_population_snap_m,
         "maximum_facility_snap_m": maximum_facility_snap_m,
         "demand_cell_count": len(cells),

@@ -7,11 +7,13 @@ from scipy.spatial import cKDTree
 
 from app.geospatial.schemas import SnappingRecord
 
+SNAP_TIE_TOLERANCE_M = 1e-6
+
 
 def build_node_tree(
     nodes: dict[str, tuple[float, float]],
 ) -> tuple[cKDTree, list[str], np.ndarray]:
-    node_ids = list(nodes)
+    node_ids = sorted(nodes)
     coordinates = np.array([nodes[node_id] for node_id in node_ids], dtype=float)
     if coordinates.size == 0:
         raise ValueError("Road graph has no coordinates")
@@ -38,7 +40,7 @@ def snap_points(
             for source_id, longitude, latitude in points
         ]
         return no_node_records, {}
-    tree, node_ids, _ = build_node_tree(nodes)
+    tree, node_ids, coordinates = build_node_tree(nodes)
     records: list[SnappingRecord] = []
     mapping: dict[str, str] = {}
     for source_id, longitude, latitude in points:
@@ -53,9 +55,34 @@ def snap_points(
                 status="invalid",
             ))
             continue
-        distances, indexes = tree.query(np.array([longitude, latitude]), k=1)
-        distance_m = float(distances)
-        node_id = node_ids[int(indexes)]
+        point = np.array([longitude, latitude])
+        distances, indexes = tree.query(point, k=2)
+        distance_m = float(distances[0])
+        nearest_index = int(indexes[0])
+        node_id = node_ids[nearest_index]
+        if (
+            len(node_ids) > 1
+            and np.isfinite(distances[1])
+            and float(distances[1]) - distance_m <= SNAP_TIE_TOLERANCE_M
+        ):
+            tied_indexes = tree.query_ball_point(
+                point,
+                distance_m + SNAP_TIE_TOLERANCE_M,
+            )
+            tied_distances = {
+                index: float(np.linalg.norm(coordinates[index] - point))
+                for index in tied_indexes
+            }
+            tied_indexes = [
+                index
+                for index, distance in tied_distances.items()
+                if distance <= distance_m + SNAP_TIE_TOLERANCE_M
+                and distance <= maximum_distance_m
+            ]
+            if tied_indexes:
+                nearest_index = min(tied_indexes, key=lambda index: node_ids[index])
+                node_id = node_ids[nearest_index]
+                distance_m = tied_distances[nearest_index]
         if not np.isfinite(distance_m):
             status = "no_node"
             node_id_result = None

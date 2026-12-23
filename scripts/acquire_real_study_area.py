@@ -140,6 +140,7 @@ def main() -> int:
         truncate_by_edge=True,
     )
     roads = ox.project_graph(roads)
+    roads.graph["crs"] = str(roads.graph["crs"])
     roads_path = processed / "roads.graphml"
     ox.save_graphml(roads, filepath=roads_path)
 
@@ -237,7 +238,7 @@ def main() -> int:
         download_timestamp=timestamp,
         file_checksum=f"sha256:{road_checksum}",
         data_format="GraphML",
-        crs="EPSG:4326",
+        crs=str(roads.graph["crs"]),
         record_count=road_count,
         classification=DataClassification.REAL,
         availability_status=DatasetStatus.DOWNLOADED,

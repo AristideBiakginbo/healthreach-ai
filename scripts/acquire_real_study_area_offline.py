@@ -30,10 +30,24 @@ from app.data_engineering.schemas import (
 from app.data_engineering.storage import study_area_directory
 from app.data_engineering.validation import road_connectivity
 from app.domain.study_area import DataAvailability, StudyArea
+from app.geospatial.network import validate_graph_crs
 
 
 def checksum(path: Path) -> str:
     return f"sha256:{sha256_file(path)}"
+
+
+def read_existing_road_graph(
+    path: Path,
+    declared_crs: str | None = None,
+) -> nx.MultiDiGraph:
+    """Read an existing GraphML road graph without changing its CRS or edges."""
+
+    graph = nx.read_graphml(path, node_type=str, force_multigraph=True)
+    if not graph.is_directed() or not isinstance(graph, nx.MultiDiGraph):
+        raise ValueError("Existing road graph must be a directed MultiDiGraph")
+    validate_graph_crs(graph, declared_crs)
+    return graph
 
 
 def parse_args() -> argparse.Namespace:
@@ -140,11 +154,7 @@ def main() -> int:
 
     extracted_roads = pbf_path.parent / "azilal_roads.graphml"
     if extracted_roads.is_file():
-        graph = nx.read_graphml(
-            extracted_roads,
-            node_type=str,
-            force_multigraph=True,
-        )
+        graph = read_existing_road_graph(extracted_roads)
     else:
         graph = extract_driving_network(
             pbf_path,
@@ -153,6 +163,7 @@ def main() -> int:
         )
     if graph.number_of_nodes() == 0 or graph.number_of_edges() == 0:
         raise RuntimeError("Extracted road graph is empty")
+    road_graph_crs = validate_graph_crs(graph).to_string()
     elapsed_seconds = round(time.monotonic() - started, 2)
 
     processed = study_area_directory(args.study_area_id)
@@ -172,6 +183,10 @@ def main() -> int:
     )
     if reloaded.number_of_nodes() == 0 or reloaded.number_of_edges() == 0:
         raise RuntimeError("Serialized road graph failed reload validation")
+    road_graph_crs = validate_graph_crs(
+        reloaded,
+        declared_crs=road_graph_crs,
+    ).to_string()
     shortest_path_nodes: list[str] | None = None
     node_pairs = list(reloaded.edges(keys=True))
     if node_pairs:
@@ -307,7 +322,7 @@ def main() -> int:
             download_timestamp=timestamp,
             file_checksum=checksum(path),
             data_format=path.suffix.removeprefix(".").upper(),
-            crs="EPSG:4326",
+            crs=road_graph_crs if kind == "roads" else "EPSG:4326",
             record_count=count,
             classification=DataClassification.REAL,
             availability_status=DatasetStatus.VALIDATED,

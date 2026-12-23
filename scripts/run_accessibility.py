@@ -15,7 +15,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--study-area-id", default="morocco-azilal")
     parser.add_argument(
         "--thresholds",
-        default="15,30,45,60,90,120",
+        default=None,
+        help="Comma-separated thresholds; default uses study-area configuration.",
     )
     parser.add_argument("--max-population-snap-m", type=float, default=5000)
     parser.add_argument("--max-facility-snap-m", type=float, default=5000)
@@ -25,10 +26,14 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> int:
     args = parse_args()
-    thresholds = tuple(
-        int(value.strip())
-        for value in args.thresholds.split(",")
-        if value.strip()
+    thresholds = (
+        None
+        if args.thresholds is None
+        else tuple(
+            int(value.strip())
+            for value in args.thresholds.split(",")
+            if value.strip()
+        )
     )
     directory = study_area_directory(args.study_area_id)
     summary = run_accessibility(
