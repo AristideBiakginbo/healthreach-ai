@@ -22,8 +22,8 @@ from app.api.schemas import (
 )
 from app.domain.study_area import StudyArea
 from app.optimization.schemas import MCLPSolution
-from app.ui.components import render_brand_lockup, render_empty_state, render_page_heading
-from app.ui.copy import WORKSPACE_NAVIGATION_GROUPS
+from app.ui.components import render_empty_state, render_page_heading
+from app.ui.health_map import configure_basemap
 from app.ui.resource_planning_service import (
     ResourcePlanningApiError,
     compatible_baselines,
@@ -40,6 +40,7 @@ from app.ui.resource_planning_service import (
     solve_scenario,
     validate_scenario,
 )
+from app.ui.shell import render_app_navigation
 from app.ui.theme import apply_theme
 
 logger = logging.getLogger(__name__)
@@ -57,66 +58,8 @@ class ResourcePlanningState:
 
 
 def _render_navigation(toggle_navigation: Callable[[], None]) -> None:
-    with (
-        ui.element("aside")
-        .props('id="workspace-sidebar" aria-label="Workspace navigation"')
-        .classes("workspace-sidebar")
-    ):
-        with ui.element("div").classes("workspace-sidebar-brand"):
-            render_brand_lockup()
-            ui.button(
-                "Close",
-                icon="close",
-                on_click=toggle_navigation,
-            ).props('aria-label="Close navigation" flat').classes("sidebar-close-button")
-        with (
-            ui.element("nav")
-            .props('aria-label="Product sections"')
-            .classes("workspace-sidebar-content")
-        ):
-            for group_name, items in WORKSPACE_NAVIGATION_GROUPS:
-                with ui.element("div").classes("workspace-nav-group"):
-                    if group_name:
-                        ui.label(group_name).classes("workspace-nav-heading")
-                    for label, icon, _ in items:
-                        route = {
-                            "Overview": "/workspace",
-                            "Health Map": "/map",
-                            "Accessibility": "/accessibility",
-                            "Priority Areas": "/priority",
-                            "Resource Planning": "/resource-planning",
-                            "Data Explorer": "/data",
-                        }.get(label)
-                        if route is None:
-                            with (
-                                ui.element("div")
-                                .props(
-                                    f'role="link" aria-disabled="true" '
-                                    f'aria-label="{label}, planned"'
-                                )
-                                .classes("workspace-nav-disabled")
-                            ):
-                                ui.icon(icon).classes("workspace-nav-icon").props(
-                                    "aria-hidden=true"
-                                )
-                                ui.label(label).classes("workspace-nav-label")
-                                ui.label("Planned").classes("workspace-nav-state")
-                            continue
-
-                        active = label == "Resource Planning"
-                        with (
-                            ui.link(target=route)
-                            .props(
-                                f'aria-label="{label}"' + (' aria-current="page"' if active else "")
-                            )
-                            .classes(
-                                "workspace-nav-link"
-                                + (" workspace-nav-link-active" if active else "")
-                            )
-                        ):
-                            ui.icon(icon).classes("workspace-nav-icon").props("aria-hidden=true")
-                            ui.label(label).classes("workspace-nav-label")
-
+    """Render the shared compact workspace navigation."""
+    render_app_navigation(toggle_navigation)
 
 def _format_number(value: float) -> str:
     return locale.format_string("%.1f", value, grouping=True)
@@ -127,36 +70,29 @@ def _format_percentage(value: float) -> str:
 
 
 def _render_limitations() -> None:
-    with (
-        ui.element("section")
-        .props('aria-labelledby="resource-limitations-heading"')
-        .classes("resource-limitations")
-    ):
-        with (
-            ui.element("h2")
-            .props('id="resource-limitations-heading"')
-            .classes("resource-section-heading")
-        ):
-            ui.label("Limitations and human review")
-        for limitation in (
-            (
-                "Selected sites are hypothetical planning candidates, not confirmed "
-                "operational clinics."
-            ),
-            "Modeled population is an estimate, not ground truth.",
-            (
-                "OpenStreetMap facility data may be incomplete; missing mapped facilities "
-                "do not prove absence of healthcare."
-            ),
-            (
-                "No verified facility capacity, staffing, land availability, or operating "
-                "conditions are available."
-            ),
-            "Results require human review and field validation.",
-            "HealthReach AI is not a clinical decision or diagnostic system.",
-        ):
-            with ui.element("p").classes("resource-limitation-item"):
-                ui.label(limitation)
+    with ui.element("section").classes("resource-limitations resource-limitations-compact"):
+        with ui.expansion(
+            "Limitations and human review", icon="fact_check"
+        ).props("dense").classes("w-full hr-secondary-disclosure"):
+            for limitation in (
+                (
+                    "Selected sites are hypothetical planning candidates, not confirmed "
+                    "operational clinics."
+                ),
+                "Modeled population is an estimate, not ground truth.",
+                (
+                    "OpenStreetMap facility data may be incomplete; missing mapped facilities "
+                    "do not prove absence of healthcare."
+                ),
+                (
+                    "No verified facility capacity, staffing, land availability, or operating "
+                    "conditions are available."
+                ),
+                "Results require human review and field validation.",
+                "HealthReach AI is not a clinical decision or diagnostic system.",
+            ):
+                with ui.element("p").classes("resource-limitation-item"):
+                    ui.label(limitation)
 
 
 def _map_layer_expression(
@@ -198,6 +134,7 @@ def _render_solution_map(
             return
 
         map_widget = ui.leaflet(center=map_data.center, zoom=8).classes("resource-map")
+        configure_basemap(map_widget)
         map_widget.run_map_method("scrollWheelZoom.disable")
         if map_data.boundary is not None:
             map_widget.generic_layer(
@@ -472,8 +409,8 @@ def register_resource_planning_page() -> None:
                 with ui.element("main").classes("workspace-content resource-planning-content"):
                     render_page_heading(
                         "Resource Planning",
-                        "Evaluate hypothetical candidate locations against a validated "
-                        "baseline and documented travel-time assumptions.",
+                        "Explore hypothetical facility locations against a validated baseline "
+                        "and travel-time constraints.",
                     )
 
                     with ui.element("section").classes("resource-input-panel"):
@@ -794,6 +731,30 @@ def register_resource_planning_page() -> None:
             result_container.set_visibility(False)
             clear_error()
             update_baseline_options()
+            if selected not in state.inputs_by_area:
+                state.loading = True
+                progress_spinner.set_visibility(True)
+                status_text.set_text("Loading compatible planning inputs…")
+                update_action_availability()
+                try:
+                    state.inputs_by_area[selected] = await get_optimization_inputs(selected)
+                except (ResourcePlanningApiError, ValidationError) as error:
+                    logger.exception(
+                        "Resource Planning inputs could not be loaded for study area %s",
+                        selected,
+                    )
+                    update_baseline_options()
+                    show_error(
+                        error.message
+                        if isinstance(error, ResourcePlanningApiError)
+                        else "The planning inputs returned invalid metadata."
+                    )
+                    return
+                finally:
+                    state.loading = False
+                    progress_spinner.set_visibility(False)
+                    update_action_availability()
+                update_baseline_options()
             status_text.set_text("Study area selected. Compatible inputs are shown above.")
 
         def change_baseline(_: ValueChangeEventArguments[Any]) -> None:
@@ -818,16 +779,6 @@ def register_resource_planning_page() -> None:
                 state.study_areas = await get_study_areas()
                 failed_areas: list[str] = []
                 for area in state.study_areas:
-                    try:
-                        state.inputs_by_area[area.study_area_id] = await get_optimization_inputs(
-                            area.study_area_id
-                        )
-                    except (ResourcePlanningApiError, ValidationError):
-                        logger.exception(
-                            "Resource Planning inputs could not be loaded for study area %s",
-                            area.study_area_id,
-                        )
-                        failed_areas.append(area.study_area_id)
                     try:
                         state.data_classification_by_area[
                             area.study_area_id
@@ -854,6 +805,17 @@ def register_resource_planning_page() -> None:
                         f"{area.data_availability.value}"
                     )
                 selected_area = study_area_id if study_area_id in area_options else None
+                if selected_area is not None:
+                    try:
+                        state.inputs_by_area[selected_area] = await get_optimization_inputs(
+                            selected_area
+                        )
+                    except (ResourcePlanningApiError, ValidationError):
+                        logger.exception(
+                            "Resource Planning inputs could not be loaded for study area %s",
+                            selected_area,
+                        )
+                        failed_areas.append(selected_area)
                 area_select.set_options(area_options, value=selected_area)
                 area_select.enable() if area_options else area_select.disable()
                 update_baseline_options()

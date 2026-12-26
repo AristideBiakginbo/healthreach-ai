@@ -113,6 +113,11 @@ async def request_api(
         "const options = "
         + options_json
         + ";"
+        + (
+            "const csrf = document.cookie.split('; ').find(row => "
+            "row.startsWith('healthreach_csrf='))?.split('=')[1] || '';"
+            "if (options.method !== 'GET') options.headers['X-CSRF-Token'] = csrf;"
+        )
         + (f"options.body = JSON.stringify({json.dumps(payload)});" if payload is not None else "")
         + "const response = await fetch("
         + json.dumps(path)

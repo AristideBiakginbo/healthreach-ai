@@ -22,7 +22,10 @@ from app.equity.schemas import (
     EquityStatus,
     PopulationComponent,
 )
-from app.geospatial.service import source_checksums
+from app.geospatial.service import (
+    assess_accessibility_provenance,
+    source_checksums,
+)
 
 STUDY_AREA_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,119}$")
 REQUIRED_CELL_COLUMNS = {
@@ -123,7 +126,8 @@ def get_equity_status(study_area_id: str) -> dict[str, object]:
         }
 
     saved_checksums = metadata.get("dataset_checksums")
-    if not isinstance(saved_checksums, dict) or saved_checksums != source_checksums(directory):
+    current_checksums = source_checksums(directory)
+    if not isinstance(saved_checksums, dict) or saved_checksums != current_checksums:
         return {
             "status": EquityStatus.INSUFFICIENT_DATA.value,
             "study_area_id": study_area_id,
@@ -131,6 +135,23 @@ def get_equity_status(study_area_id: str) -> dict[str, object]:
                 "Source datasets changed since this accessibility analysis; "
                 "rerun it before using the screening results."
             ),
+        }
+    provenance = assess_accessibility_provenance(
+        directory,
+        metadata=metadata,
+        current_checksums=current_checksums,
+        study_area_id=study_area_id,
+    )
+    if not provenance.is_current:
+        return {
+            "status": EquityStatus.INSUFFICIENT_DATA.value,
+            "study_area_id": study_area_id,
+            "reason": (
+                "Accessibility inputs are stale or their configuration provenance "
+                f"cannot be verified: {provenance.reason}"
+            ),
+            "fingerprint_schema": provenance.fingerprint_schema,
+            "result_fingerprint_status": provenance.result_fingerprint_status,
         }
 
     population_values = frame["population"].to_numpy(dtype=float)
@@ -242,6 +263,8 @@ def get_equity_status(study_area_id: str) -> dict[str, object]:
         "analysis_id": metadata.get("analysis_id"),
         "created_at": metadata.get("created_at"),
         "data_classification": metadata.get("data_classification"),
+        "fingerprint_schema": provenance.fingerprint_schema,
+        "result_fingerprint_status": provenance.result_fingerprint_status,
         "population_quality": metadata.get("population_quality", {}),
         "administrative_unit_count": administrative_unit_count,
         "administrative_ranking_status": comparison_status,

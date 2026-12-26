@@ -23,6 +23,17 @@ class Settings(BaseSettings):
     port: int = 8080
     reload: bool = False
     preferred_real_pilot_study_area_id: str | None = None
+    agent_llm_base_url: str | None = None
+    agent_llm_api_key: str | None = None
+    agent_llm_model: str | None = None
+    agent_llm_timeout_seconds: float = 20.0
+    auth_database_path: str = "data/metadata/auth.sqlite3"
+    auth_session_minutes: int = 480
+    auth_idle_minutes: int = 60
+    auth_cookie_name: str = "healthreach_session"
+    auth_csrf_cookie_name: str = "healthreach_csrf"
+    auth_allowed_origins: tuple[str, ...] = ()
+    auth_bootstrap_token: str | None = None
 
 
 @lru_cache

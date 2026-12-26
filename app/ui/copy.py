@@ -15,6 +15,9 @@ WORKSPACE_NAVIGATION_GROUPS = (
     (
         "PLANNING",
         (
+            ("Health Burden", "monitor_heart", False),
+            ("Health Priority", "analytics", False),
+            ("AI Assistant", "smart_toy", False),
             ("Accessibility", "route", False),
             ("Priority Areas", "location_searching", False),
             ("Resource Planning", "inventory_2", False),

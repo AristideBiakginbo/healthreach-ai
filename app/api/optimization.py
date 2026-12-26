@@ -4,7 +4,7 @@ import re
 from pathlib import Path
 from typing import NoReturn
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi import Path as PathParameter
 
 import app.data_engineering.storage as data_storage
@@ -20,6 +20,8 @@ from app.api.schemas import (
     OptimizationScenarioValidationResponse,
     OptimizationStudyAreaMetadata,
 )
+from app.auth.dependencies import require_principal, require_study_area
+from app.auth.models import Principal
 from app.data_engineering.catalog import get_study_area
 from app.domain.study_area import StudyArea
 from app.optimization.baseline import BaselineSnapshot, capture_baseline
@@ -32,6 +34,8 @@ from app.optimization.schemas import (
 )
 from app.optimization.solution_storage import load_mclp_solution
 from app.optimization.storage import load_candidate_set, load_routing_result
+
+REQUIRE_PRINCIPAL = Depends(require_principal)
 
 router = APIRouter(prefix="/api/optimization", tags=["optimization"])
 STUDY_AREA_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,119}$")
@@ -349,9 +353,11 @@ def _discover_inputs(study_area_id: str) -> OptimizationInputsResponse:
 @router.get("/inputs", response_model=OptimizationInputsResponse)
 def get_optimization_inputs(
     study_area_id: str = Query(..., min_length=1, max_length=120),
+    principal: Principal = REQUIRE_PRINCIPAL,
 ) -> OptimizationInputsResponse:
     """List existing compatible optimization artifacts without running analysis."""
 
+    require_study_area(principal, study_area_id)
     return _discover_inputs(study_area_id)
 
 
@@ -361,9 +367,11 @@ def get_optimization_inputs(
 )
 def validate_optimization_scenario(
     request: OptimizationScenarioRequest,
+    principal: Principal = REQUIRE_PRINCIPAL,
 ) -> OptimizationScenarioValidationResponse:
     """Validate scenario parameters and artifact compatibility without solving."""
 
+    require_study_area(principal, request.study_area_id)
     try:
         baseline, candidate_set, routing = _load_scenario_artifacts(
             request.study_area_id,
@@ -408,9 +416,11 @@ def validate_optimization_scenario(
 @router.post("/solve", response_model=OptimizationExecutionResponse)
 def execute_optimization(
     request: OptimizationScenarioRequest,
+    principal: Principal = REQUIRE_PRINCIPAL,
 ) -> OptimizationExecutionResponse:
     """Execute and persist one MCLP solution on explicit user request."""
 
+    require_study_area(principal, request.study_area_id)
     try:
         solution = optimization_solver.solve_and_store_mclp(
             request.study_area_id,
@@ -439,9 +449,11 @@ def execute_optimization(
 def get_optimization_solution(
     solution_id: str = PathParameter(pattern=r"^[0-9a-f]{24}$"),
     study_area_id: str = Query(..., min_length=1, max_length=120),
+    principal: Principal = REQUIRE_PRINCIPAL,
 ) -> MCLPSolution:
     """Load a persisted solution and revalidate its source artifact provenance."""
 
+    require_study_area(principal, study_area_id)
     _require_study_area(study_area_id)
     if not _processed_directory(study_area_id).is_dir():
         _http_error(404, "solution_not_found", "The requested solution was not found.")

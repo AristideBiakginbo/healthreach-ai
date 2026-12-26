@@ -88,6 +88,12 @@ list when present. Otherwise, all distinct categories in that area's mapped
 facility dataset are available and included by default. A requested or
 configured category absent from the dataset is rejected.
 
+That fallback is an application rule, not evidence that every mapped category is
+the institutionally preferred service scope. The active Azilal baseline
+therefore labels its scope as `clinic`, `doctor`, and `hospital` (56 mapped
+facilities), but makes no claim that hospitals must be included or that an
+earlier clinic-plus-doctor selection was wrong.
+
 Unreachable and unsnapped population remain in the denominator.
 
 When reachable cells are reported, results include population-weighted mean,
@@ -98,25 +104,69 @@ into 0-15, 15-30, 30-45, 45-60, 60-90, 90-120, and over-120 minute intervals.
 
 The service uses a bounded in-memory cache for route results. Its key includes
 source dataset fingerprints, facility filtering, snapping settings, connector
-speed, the study-area identifier, and the resolved configuration fingerprint
+speed, the study-area identifier, and the resolved configuration
 (travel mode, thresholds, CRS, population reference year, road-speed profile,
-and facility categories). A configuration or source-data change invalidates
-the matching cached analysis.
+and facility categories). A configuration or source-data change invalidates the
+matching cached analysis.
 
-## Existing persisted Azilal run
+The original `configuration_fingerprint` is now explicitly labelled **legacy
+configuration-fingerprint v1**. It is retained so existing artifacts remain
+readable, but it hashes only the resolved study-area configuration. It does not
+bind run-specific `facility_types`/effective categories, the selected threshold
+subset, connector speed, snapping limits, dataset checksums, algorithm version,
+population allocation method, or routing method. Two different selections run
+against the same resolved study-area configuration can therefore share a v1
+value. It must not be presented as a complete result configuration.
 
-The following values are from the existing persisted artifact, not a run of
-the Phase E1 configuration flow:
+New analyses additionally record a versioned, deterministic **result-affecting
+fingerprint v2** (`result_fingerprint`, schema
+`study-area-accessibility-fingerprint-v2`). Canonical compact JSON with sorted
+keys covers:
 
-Measured and persisted values include:
+- study-area identifier, algorithm version and resolved configuration metadata;
+- the effective selected facility categories and selected thresholds;
+- maximum population and facility snapping distances and connector speed;
+- the source checksum map (and derived dataset fingerprint);
+- population reference year, allocation method and denominator definition;
+- routing method and road-graph source CRS/provenance.
 
-- 1,460 positive population demand cells
-- 472,370.2297 modeled population
-- 446.86 unsnapped population
-- 56 snapped mapped facilities
-- 351,910.86 reachable population
-- 120,012.51 unreachable population
-- 74.496% coverage at 120 minutes
+The payload has no timestamps or random values. New metadata records the schema
+version alongside the fingerprint. Freshness assessment recomputes v2 from the
+recorded run parameters, the resolved current configuration, and the verified
+source checksums; a missing, malformed, conflicting or mismatched v2 record
+fails closed. Older artifacts keep their original v1 or v2 compatibility
+checks and are reported as legacy, with the run-specific fingerprint explicitly
+unavailable. They are never relabelled as v2 and are not backfilled.
 
-These values describe the graph and modeled assumptions, not real-world
-healthcare deprivation or service availability.
+## Current persisted Azilal baseline
+
+The following values were independently reconciled from the existing persisted
+artifact without running accessibility:
+
+- Analysis ID: `509765be7a5c440a003990f7`
+- Created: `2026-12-24T13:55:46.508867+00:00`
+- Included scope: `clinic`, `doctor`, `hospital`; 56 mapped facilities
+- Threshold: 30 minutes; travel mode: driving; connector speed: 1.4 m/s
+- Eligible modeled population: 472,370.22970271856
+- Covered modeled population: 141,023.13785383105
+- Coverage: 29.85436612772624%
+- Population outside the modeled 30-minute accessibility threshold:
+  331,347.0918488875 (70.14563387227376%); includes reachable-beyond,
+  network-unreachable and unsnapped population
+- GeoParquet: 1,460 rows; 1,058 reachable, 384 network-unreachable, 18 unsnapped;
+  all rows carry the analysis ID
+
+The summary's 30-minute numerator and percentage reconcile exactly to the cell
+GeoParquet. Source checksums and the legacy configuration fingerprint v1 also
+agree. The result-affecting fingerprint v2 is **unavailable** for this artifact
+because it predates that schema; this is shown explicitly rather than invented.
+The older 120-minute 74.496% figure came from a superseded artifact that is no
+longer available and is not part of the current baseline.
+
+These values describe modeled geographic accessibility and its assumptions,
+not confirmed healthcare deprivation, actual service availability, capacity or
+clinical outcomes. See
+[`demonstration-methodology-note.md`](./demonstration-methodology-note.md) for
+the institutional demonstration note and
+[`accessibility-provenance-review.md`](./accessibility-provenance-review.md)
+for the full audit.

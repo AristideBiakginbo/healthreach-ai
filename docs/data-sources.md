@@ -134,6 +134,35 @@ study area or that its data is suitable for a particular analysis. Check the
 specific product and terms before use. National, regional, and documented
 local imports should be supported through separate adapters when appropriate.
 
+## M2 health-burden source status
+
+`data/metadata/health_burden_catalog.json` defines WHO GHO indicator
+`MDG_0000000020`, TB incidence per 100 000 population per year. The adapter
+preserves WHO's annual country geography, source update timestamp, display
+value, numeric value, and low/high uncertainty bounds. This is a modeled WHO
+estimate, not a notification count or observed local rate.
+
+At source verification on 23 December 2026, the WHO API returned Morocco
+country-year records for 2000–2025. Actual rows and availability can change;
+the importer only persists records returned by a specific explicit request.
+The repository does not bundle an imported WHO snapshot. Use
+`python -m scripts.ingest_who_gho_tb_incidence` only after confirming the
+specific data reuse terms. WHO's general copyright guidance includes
+non-commercial publication licensing and requires permission for commercial
+use; the current catalog correctly records the source's license state as
+`review_required`.
+
+The WHO country code `MAR` is a national geography, not the Azilal province.
+The M2 service reports the indicator unavailable for the current Azilal
+boundary and does not allocate national estimates to that area. No local
+observation is not zero burden. Source vintage differences must be reviewed:
+WHO warns that TB burden estimates can change between report editions. See
+[`health-burden-methodology.md`](./health-burden-methodology.md) for the
+indicator definition, API and estimation-method links, exact geography rules,
+status semantics, and future deterministic agent-tool boundary. The 2026
+report's new state-space method was specifically applied to Mongolia and
+Thailand; it is not assumed to describe WHO's Morocco estimate.
+
 ## Phase 5A candidate and routing provenance
 
 Phase 5A reuses a specifically identified persisted Phase 3 analysis; it does
@@ -190,6 +219,24 @@ record or provider name alone is not evidence that data was downloaded,
 validated, or made operational. Store large raw and externally sourced files
 outside version control under ignored `data/raw/` or `data/external/`
 directories. Do not add patient records or protected health information.
+
+## M2.4 verified health-burden sources
+
+- **WHO GHO OData API (`who-gho-tb-incidence-rate`):** Country-level (`MAR`)
+  annual TB incidence rate (`MDG_0000000020`, `modeled`, 2000–2025, 95% UI
+  bounds). `license_status = review_required` (CC BY 4.0 / CC BY-NC-SA 3.0 IGO
+  product review).
+- **Morocco Ministry of Health *Santé en Chiffres 2024 VF*
+  (`morocco-msps-sante-en-chiffres-2024`):** Observed DELM mandatory
+  notifications from `Tableau 80` (p. 106) and `Tableau 81` (p. 107) for
+  Azilal (`PROVINCE`), Béni Mellal-Khénifra (`REGION`), and Morocco
+  (`COUNTRY`). `license_status = review_required` (PDF has no explicit open
+  license tag).
+- **Morocco Ministry of Health / HCP *ENPSF 2018 Principaux Indicateurs
+  Régionaux* (`morocco-enpsf-2018-regional`):** Survey-derived (`estimated`)
+  chronic-disease, diabetes, and hypertension proportions from `Figures 3.1,
+  3.3, 3.4` (pp. 16–17) at `REGION` (Béni Mellal-Khénifra, 1,080 households)
+  and `COUNTRY` (`MAR`) levels only. `license_status = review_required`.
 
 ## Reporting
 

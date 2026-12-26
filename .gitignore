@@ -31,3 +31,12 @@ data/metadata/
 .coverage
 htmlcov/
 cache/
+
+# Local test artifacts
+pytest-of-*/
+
+# Local developer tooling and session data
+.dsh/
+
+# Local integrity review artifacts
+.review/

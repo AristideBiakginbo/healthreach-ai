@@ -1,13 +1,20 @@
 """FastAPI application and NiceGUI entry point."""
 
 import uvicorn
-from fastapi import FastAPI
+from fastapi import Depends, FastAPI
 from nicegui import ui
 
+from app.api.agent import router as agent_router
+from app.api.auth import router as auth_router
 from app.api.data import router as data_router
 from app.api.equity import router as equity_router
 from app.api.health import router as health_router
+from app.api.health_burden import router as health_burden_router
 from app.api.optimization import router as optimization_router
+from app.api.priority import router as priority_router
+from app.auth.dependencies import require_principal
+from app.auth.middleware import AuthenticationMiddleware
+from app.auth.store import AuthStoreUnavailable, initialize_auth_store
 from app.config import get_settings
 from app.ui.pages import register_pages
 
@@ -17,10 +24,19 @@ app = FastAPI(
     description="Decision-support foundation for healthcare accessibility planning.",
     version="0.1.0",
 )
+app.add_middleware(AuthenticationMiddleware)
 app.include_router(health_router)
-app.include_router(data_router)
-app.include_router(equity_router)
-app.include_router(optimization_router)
+app.include_router(auth_router)
+app.include_router(data_router, dependencies=[Depends(require_principal)])
+app.include_router(equity_router, dependencies=[Depends(require_principal)])
+app.include_router(health_burden_router, dependencies=[Depends(require_principal)])
+app.include_router(priority_router, dependencies=[Depends(require_principal)])
+app.include_router(agent_router, dependencies=[Depends(require_principal)])
+app.include_router(optimization_router, dependencies=[Depends(require_principal)])
+try:
+    initialize_auth_store()
+except AuthStoreUnavailable as error:
+    raise RuntimeError("Authentication persistence is unavailable.") from error
 register_pages()
 ui.run_with(app, title=settings.app_name, dark=False, show_welcome_message=False)
 

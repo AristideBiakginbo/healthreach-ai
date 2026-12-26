@@ -21,6 +21,9 @@ The application currently provides:
   areas with persisted analysis outputs.
 - A Phase 5A candidate-generation and sparse directed-routing foundation
   with a standalone Phase 5B.1 maximum-coverage solver.
+- Local password authentication with persistent SQLite sessions, Argon2id
+  password hashing, CSRF protection, RBAC, and organization-aware study-area
+  isolation.
 
 The Azilal pilot has cataloged boundary, population, mapped facility, and road
 inputs. Its outputs are modeled planning estimates; they do not prove actual
@@ -95,8 +98,16 @@ is shown in the workspace.
 ## Run locally
 
 ```powershell
-python -m app.main
+$env:AUTH_BOOTSTRAP_TOKEN = "<high-entropy bootstrap secret>"
+.\.venv\Scripts\python.exe scripts\provision_first_administrator.py
+$env:AUTH_BOOTSTRAP_TOKEN = $null
+.\.venv\Scripts\python.exe -m app.main
 ```
+
+Public registration is disabled. The bootstrap token is required only once,
+and real credentials must never be committed. The login page is available at
+`/login`. Authentication and deployment details are documented in
+`docs/authentication.md`.
 
 ## Phase 3 accessibility
 
@@ -116,6 +127,14 @@ analysis assumptions in `accessibility-analysis.json`.
 The `/accessibility` workspace and
 `/api/accessibility/summary` endpoint expose the same service results.
 These are planning estimates, not claims of real healthcare availability.
+Accessibility and derived priority views display the analysis ID, timestamp,
+facility scope, travel mode and threshold, population dataset and denominator,
+coverage and the modeled threshold complement together. New runs record a
+versioned result-affecting fingerprint; legacy artifacts remain readable but
+show their run-specific fingerprint as unavailable rather than reinterpreting
+the old configuration fingerprint. See
+[`docs/demonstration-methodology-note.md`](docs/demonstration-methodology-note.md)
+and [`docs/accessibility-provenance-review.md`](docs/accessibility-provenance-review.md).
 
 ## Phase 4 priority screening
 

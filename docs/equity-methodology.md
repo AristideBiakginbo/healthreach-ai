@@ -130,10 +130,14 @@ Accessibility cell outputs are stored below
 - checksums for boundary, population, facilities, and road source files;
 - real/synthetic classification and population quality counts.
 
-The source checksums are checked before serving persisted equity outputs. If a
-source changes, the equity endpoints report insufficient data until the
-accessibility analysis is rerun. Raw sources and generated local outputs are
-not copied into version control.
+The source checksums and accessibility provenance are checked before serving
+persisted equity outputs. If a source or the resolved analytical configuration
+changes, the equity endpoints report insufficient data until the accessibility
+analysis is rerun. A legacy configuration-fingerprint v1 verification does not
+establish the run-specific facility/threshold fingerprint; new analyses record
+the versioned result-affecting fingerprint v2 described in
+[`accessibility-methodology.md`](./accessibility-methodology.md). Raw sources
+and generated local outputs are not copied into version control.
 
 ## Phase 3 model assumptions and limitations
 

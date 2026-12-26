@@ -4,13 +4,18 @@ import json
 import re
 from pathlib import Path
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel
 
+from app.auth.dependencies import require_principal, require_study_area
+from app.auth.models import Principal
+from app.auth.store import can_access_study_area
 from app.data_engineering.catalog import list_catalog, list_study_areas
 from app.data_engineering.schemas import DataClassification, DatasetCatalogRecord
 from app.data_engineering.storage import study_area_directory
 from app.geospatial.service import run_accessibility
+
+REQUIRE_PRINCIPAL = Depends(require_principal)
 
 router = APIRouter(prefix="/api", tags=["data"])
 
@@ -41,31 +46,43 @@ class AccessibilityStatus(BaseModel):
 
 
 @router.get("/study-areas")
-def get_study_areas() -> list[dict[str, object]]:
+def get_study_areas(
+    principal: Principal = REQUIRE_PRINCIPAL,
+) -> list[dict[str, object]]:
     """List persisted study-area configuration metadata."""
 
     return [
         study_area.model_dump(mode="json")
         for study_area in list_study_areas()
+        if can_access_study_area(principal, study_area.study_area_id)
     ]
 
 
 @router.get("/data/catalog", response_model=list[DatasetCatalogRecord])
 def get_data_catalog(
     study_area_id: str | None = Query(default=None, max_length=120),
+    principal: Principal = REQUIRE_PRINCIPAL,
 ) -> list[DatasetCatalogRecord]:
     """List catalog records, optionally for one study area."""
 
+    if study_area_id is not None:
+        require_study_area(principal, study_area_id)
     return list_catalog(study_area_id)
 
 
 @router.get("/data/status", response_model=DataStatus)
 def get_data_status(
     study_area_id: str | None = Query(default=None, max_length=120),
+    principal: Principal = REQUIRE_PRINCIPAL,
 ) -> DataStatus:
     """Return study-area and catalog counts without asserting service readiness."""
 
-    study_areas = list_study_areas()
+    if study_area_id is not None:
+        require_study_area(principal, study_area_id)
+    study_areas = [
+        area for area in list_study_areas()
+        if can_access_study_area(principal, area.study_area_id)
+    ]
     catalog = list_catalog(study_area_id)
     return DataStatus(
         study_area_id=study_area_id,
@@ -88,11 +105,13 @@ def get_data_status(
 @router.get("/data/quality")
 def get_data_quality(
     study_area_id: str = Query(..., min_length=1, max_length=120),
+    principal: Principal = REQUIRE_PRINCIPAL,
 ) -> dict[str, object]:
     """Load structured quality reports for one study area."""
 
     if "/" in study_area_id or "\\" in study_area_id or ".." in study_area_id:
         raise HTTPException(status_code=422, detail="invalid study_area_id")
+    require_study_area(principal, study_area_id)
     quality_path: Path = study_area_directory(study_area_id) / "quality.json"
     if not quality_path.exists():
         raise HTTPException(status_code=404, detail="quality report not found")
@@ -103,8 +122,10 @@ def get_data_quality(
 @router.get("/accessibility/status")
 def get_accessibility_status(
     study_area_id: str = Query(..., min_length=1, max_length=120),
+    principal: Principal = REQUIRE_PRINCIPAL,
 ) -> AccessibilityStatus:
     validate_study_area_id(study_area_id)
+    require_study_area(principal, study_area_id)
     directory = study_area_directory(study_area_id)
     required = (
         "administrative.geojson",
@@ -134,8 +155,10 @@ def get_accessibility_summary(
     maximum_population_snap_m: float = Query(default=5000, ge=0, le=100000),
     maximum_facility_snap_m: float = Query(default=5000, ge=0, le=100000),
     connector_speed_mps: float = Query(default=1.4, gt=0, le=100),
+    principal: Principal = REQUIRE_PRINCIPAL,
 ) -> dict[str, object]:
     validate_study_area_id(study_area_id)
+    require_study_area(principal, study_area_id)
     try:
         threshold_tuple = (
             None
@@ -181,11 +204,17 @@ def get_accessibility_results(
     study_area_id: str = Query(..., min_length=1, max_length=120),
     thresholds: str | None = Query(default=None, max_length=120),
     facility_types: str | None = Query(default=None, max_length=300),
+    principal: Principal = REQUIRE_PRINCIPAL,
 ) -> dict[str, object]:
+    require_study_area(principal, study_area_id)
     return get_accessibility_summary(
         study_area_id,
         thresholds,
         facility_types,
+        5000,
+        5000,
+        1.4,
+        principal,
     )
 
 
@@ -194,11 +223,17 @@ def get_accessibility_coverage(
     study_area_id: str = Query(..., min_length=1, max_length=120),
     thresholds: str | None = Query(default=None, max_length=120),
     facility_types: str | None = Query(default=None, max_length=300),
+    principal: Principal = REQUIRE_PRINCIPAL,
 ) -> dict[str, object]:
+    require_study_area(principal, study_area_id)
     summary = get_accessibility_summary(
         study_area_id,
         thresholds,
         facility_types,
+        5000,
+        5000,
+        1.4,
+        principal,
     )
     return {
         "study_area_id": study_area_id,

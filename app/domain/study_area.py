@@ -63,6 +63,7 @@ class StudyArea(BaseModel):
     iso_country_code: ISO3166Alpha2
     administrative_region: str | None = None
     administrative_level: int | None = Field(default=None, ge=0)
+    parent_administrative_region: str | None = None
     geographic_boundary_reference: str | None = None
     geographic_bounds: GeographicBounds | None = None
     projected_crs: str | None = None

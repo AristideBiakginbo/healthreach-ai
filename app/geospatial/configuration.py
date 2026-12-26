@@ -2,6 +2,8 @@
 
 import hashlib
 import json
+import math
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -14,6 +16,12 @@ from app.geospatial.network import ROAD_SPEEDS_KMH, validate_metric_crs
 LEGACY_ACCESSIBILITY_THRESHOLDS_MINUTES = (15, 30, 45, 60, 90, 120)
 LEGACY_DEFAULT_ROAD_SPEED_KMH = 35.0
 ACCESSIBILITY_CONFIGURATION_VERSION = "study-area-accessibility-v1"
+ACCESSIBILITY_CONFIGURATION_FINGERPRINT_VERSION = "study-area-accessibility-fingerprint-v2"
+ACCESSIBILITY_ROUTING_METHOD = "reversed_directed_multi_source_dijkstra"
+ACCESSIBILITY_POPULATION_DENOMINATOR_DEFINITION = (
+    "sum_of_positive_eligible_modeled_population_in_study_area_"
+    "including_unreachable_and_unsnapped"
+)
 SUPPORTED_ACCESSIBILITY_TRAVEL_MODES = ("driving",)
 
 
@@ -54,6 +62,67 @@ class AccessibilityConfiguration:
     def fingerprint(self) -> str:
         payload = json.dumps(self.as_metadata(), sort_keys=True, allow_nan=False)
         return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def build_result_affecting_fingerprint(
+    *,
+    study_area_id: str,
+    configuration: AccessibilityConfiguration,
+    dataset_fingerprint: str,
+    effective_facility_categories: tuple[str, ...],
+    thresholds_minutes: tuple[int, ...],
+    maximum_population_snap_m: float,
+    maximum_facility_snap_m: float,
+    connector_speed_mps: float,
+    algorithm_version: str = "healthreach-accessibility-v3",
+    dataset_checksums: Mapping[str, str] | None = None,
+    population_allocation_method: str = (
+        "source_pixel_values_retained_without_fractional_area_weighting"
+    ),
+    routing_method: str = ACCESSIBILITY_ROUTING_METHOD,
+    road_graph_source_crs: str | None = None,
+    road_graph_crs_provenance: str | None = None,
+    population_denominator_definition: str = ACCESSIBILITY_POPULATION_DENOMINATOR_DEFINITION,
+) -> str:
+    """Build a versioned deterministic fingerprint for one complete result configuration.
+
+    This is intentionally separate from the legacy v1 configuration fingerprint:
+    existing persisted artifacts remain readable while new runs and cache identities
+    include every result-affecting input represented by the accessibility pipeline.
+    """
+    numeric_values = {
+        "maximum_population_snap_m": maximum_population_snap_m,
+        "maximum_facility_snap_m": maximum_facility_snap_m,
+        "connector_speed_mps": connector_speed_mps,
+    }
+    canonical_numbers = {}
+    for name, value in numeric_values.items():
+        number = float(value)
+        if not math.isfinite(number):
+            raise ValueError(f"{name} must be finite to build an accessibility fingerprint.")
+        canonical_numbers[name] = number
+
+    payload: dict[str, object] = {
+        "fingerprint_version": ACCESSIBILITY_CONFIGURATION_FINGERPRINT_VERSION,
+        "algorithm_version": algorithm_version,
+        "study_area_id": study_area_id,
+        "configuration": configuration.as_metadata(),
+        "dataset_fingerprint": dataset_fingerprint,
+        "effective_facility_categories": sorted(set(effective_facility_categories)),
+        "thresholds_minutes": sorted(set(thresholds_minutes)),
+        **canonical_numbers,
+        "population_allocation_method": population_allocation_method,
+        "population_denominator_definition": population_denominator_definition,
+        "routing_method": routing_method,
+        "road_graph_source_crs": road_graph_source_crs,
+        "road_graph_crs_provenance": road_graph_crs_provenance,
+    }
+    if dataset_checksums is not None:
+        payload["dataset_checksums"] = {
+            name: checksum for name, checksum in sorted(dataset_checksums.items())
+        }
+    encoded = json.dumps(payload, sort_keys=True, allow_nan=False, separators=(",", ":"))
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
 
 def resolve_accessibility_configuration(

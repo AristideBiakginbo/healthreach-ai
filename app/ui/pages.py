@@ -45,23 +45,29 @@ from app.geospatial.configuration import (
     effective_facility_categories,
     resolve_accessibility_configuration,
 )
+from app.geospatial.evidence import AccessibilityEvidence, load_accessibility_evidence
 from app.geospatial.service import (
     accessibility_outputs_are_current,
     run_accessibility,
 )
+from app.ui.accessibility_view import render_accessibility_context
+from app.ui.assistant import register_assistant_page
+from app.ui.auth import register_auth_pages
 from app.ui.components import (
     render_brand_lockup,
     render_empty_state,
     render_page_heading,
-    render_public_footer,
-    render_public_header,
 )
 from app.ui.copy import (
-    TAGLINE,
     WORKSPACE_NAVIGATION_GROUPS,
 )
-from app.ui.health_map import register_health_map_page
+from app.ui.health_burden import register_health_burden_page
+from app.ui.health_map import configure_basemap
+from app.ui.landing import render_landing_page
+from app.ui.map_center import register_map_center_page
+from app.ui.priority_intelligence import register_health_priority_page
 from app.ui.resource_planning import register_resource_planning_page
+from app.ui.shell import render_app_navigation
 from app.ui.study_area_selection import (
     select_default_study_area,
     study_area_classification_label,
@@ -86,6 +92,7 @@ class PersistedAccessibilityAnalysis:
     facility_types: tuple[str, ...] = ()
     issue: str | None = None
     stale: bool = False
+    evidence: AccessibilityEvidence | None = None
 
 
 def _load_readiness_snapshot(study_area_id: str | None = None) -> ReadinessSnapshot:
@@ -170,6 +177,13 @@ def _load_persisted_accessibility_analysis(
         summary=summary,
         thresholds=tuple(thresholds_value),
         facility_types=tuple(facility_types_value),
+        evidence=load_accessibility_evidence(
+            study_area_id,
+            metadata=metadata,
+            summary=summary,
+            configuration=configuration,
+            assume_current=True,
+        ),
     )
 
 
@@ -391,6 +405,7 @@ def _render_workspace_geographic_overview(
             ).classes("workspace-overview-copy")
         else:
             map_widget = ui.leaflet(center=center, zoom=8).classes("accessibility-map")
+            configure_basemap(map_widget)
             map_widget.run_map_method("scrollWheelZoom.disable")
             _add_accessibility_map_layers(map_widget, boundary, facilities)
         if boundary_notice is not None:
@@ -403,6 +418,21 @@ def _render_workspace_modules() -> None:
             "Health Map",
             "Explore persisted layers together on the interactive map.",
             "/map",
+        ),
+        (
+            "Health Burden",
+            "Inspect disease notifications, survey estimates, and modeled burden by level.",
+            "/health-burden",
+        ),
+        (
+            "Health Priority",
+            "Evaluate multi-dimensional priority scores, weights, and missing inputs.",
+            "/health-priority",
+        ),
+        (
+            "AI Assistant",
+            "Ask evidence-grounded questions backed by deterministic platform tools.",
+            "/assistant",
         ),
         (
             "Data Explorer",
@@ -466,86 +496,42 @@ def _readiness_state(snapshot: ReadinessSnapshot) -> str:
 def register_pages() -> None:
     """Register the public site, product workspace, and diagnostics page."""
 
+    register_auth_pages()
+
     @ui.page("/")
     def landing_page() -> None:
         readiness = _load_readiness_snapshot()
         apply_theme()
-        render_public_header()
-        with ui.element("div").classes("landing-main"):
-            with ui.element("section").classes("landing-hero"):
-                with ui.element("div"):
-                    ui.label(TAGLINE).classes("landing-tagline")
-                    with ui.element("h1").classes("landing-title"):
-                        ui.label("Healthcare accessibility.")
-                    ui.label(
-                        "A global platform for public agencies and health partners "
-                        "planning access to care."
-                    ).classes("landing-copy")
-                    with ui.row().classes("public-actions landing-cta"):
-                        ui.link("Open workspace", "/workspace").classes(
-                            "action-link action-primary"
-                        )
-                        ui.link("Explore capabilities", "#capabilities").classes(
-                            "action-link action-secondary"
-                        )
-                    ui.label(_readiness_summary(readiness)).classes("landing-note")
-                    if not readiness.metadata_unavailable:
-                        for area in readiness.study_areas:
-                            area_records = tuple(
-                                record
-                                for record in readiness.catalog_records
-                                if record.study_area_id == area.study_area_id
-                            )
-                            area_name = area.administrative_region or area.country_name
-                            ui.label(
-                                f"{area_name} · {_classification_label(area_records)} · "
-                                f"{area.data_availability.value.replace('_', ' ')}"
-                            ).classes("landing-note")
-                with (
-                    ui.element("section")
-                    .props('aria-label="International product design"')
-                    .classes("scope-panel")
-                ):
-                    ui.label("GLOBAL BY DESIGN").classes("scope-heading")
-                    ui.label(
-                        "Study areas, data coverage, and planning assumptions are "
-                        "configured independently for each geography."
-                    ).classes("scope-copy")
-                    ui.label(
-                        "No country is treated as available until its data is validated."
-                    ).classes("scope-copy")
-
-            with ui.element("section").props('id="capabilities"').classes("capabilities-section"):
-                with ui.element("div").classes("section-heading-row"):
-                    with ui.element("h2").classes("section-heading"):
-                        ui.label("Implemented modules")
-                    ui.label("Input-dependent").classes("section-context")
-                with ui.element("div").classes("capability-grid"):
-                    for title, description in (
-                        (
-                            "Modeled Accessibility Analysis",
-                            "Estimate travel access from configured population, facility, "
-                            "and road inputs.",
-                        ),
-                        (
-                            "Priority Intelligence",
-                            "Screen persisted population-cell access results; this is not "
-                            "an administrative-area ranking.",
-                        ),
-                        (
-                            "Resource Planning",
-                            "Optimize compatible persisted scenarios; selected locations "
-                            "are hypothetical.",
-                        ),
-                    ):
-                        with ui.element("div").classes("capability-item"):
-                            ui.label(title).classes("capability-title")
-                            ui.label(description).classes("capability-copy")
-                ui.label(
-                    "Catalog validation does not establish facility operations, service capacity, "
-                    "or real-world access."
-                ).classes("capability-copy")
-        render_public_footer()
+        area_lines: list[str] = []
+        if not readiness.metadata_unavailable:
+            for area in readiness.study_areas:
+                area_records = tuple(
+                    record
+                    for record in readiness.catalog_records
+                    if record.study_area_id == area.study_area_id
+                )
+                area_name = area.administrative_region or area.country_name
+                area_lines.append(
+                    f"{area_name} · {_classification_label(area_records)} · "
+                    f"{area.data_availability.value.replace('_', ' ')}"
+                )
+        show_pilot_preview = bool(
+            not readiness.metadata_unavailable
+            and any(area.study_area_id == "morocco-azilal" for area in readiness.study_areas)
+            and tuple(
+                record
+                for record in readiness.catalog_records
+                if record.study_area_id == "morocco-azilal"
+                and record.classification == DataClassification.REAL
+                and record.availability_status == DatasetStatus.VALIDATED
+                and record.validation_status == ValidationStatus.VALIDATED
+            )
+        )
+        render_landing_page(
+            readiness_summary=_readiness_summary(readiness),
+            area_lines=tuple(area_lines),
+            show_pilot_preview=show_pilot_preview,
+        )
 
     @ui.page("/workspace")
     def workspace_page(study_area_id: str | None = None) -> None:
@@ -570,6 +556,17 @@ def register_pages() -> None:
                 ),
             )
         apply_theme()
+        # The map is the authenticated home. Browsers are upgraded to the live
+        # map-first workspace; the server-rendered overview below remains as a
+        # no-JavaScript fallback and preserves the catalog-backed readiness view.
+        map_target = (
+            "/map?" + urlencode({"study_area_id": study_area_id})
+            if study_area_id
+            else "/map"
+        )
+        ui.add_body_html(
+            "<script>window.location.replace(" + json.dumps(map_target) + ");</script>"
+        )
         navigation_toggled = False
         layout = ui.element("div").classes("workspace-shell")
 
@@ -582,10 +579,11 @@ def register_pages() -> None:
                 layout.classes(remove="navigation-toggled")
 
         with layout:
+            render_app_navigation(toggle_navigation)
             with (
                 ui.element("aside")
-                .props('id="workspace-sidebar" aria-label="Workspace navigation"')
-                .classes("workspace-sidebar")
+                .props('id="legacy-workspace-sidebar" aria-label="Legacy workspace navigation"')
+                .classes("workspace-sidebar legacy-sidebar")
             ):
                 with ui.element("div").classes("workspace-sidebar-brand"):
                     render_brand_lockup()
@@ -650,6 +648,36 @@ def register_pages() -> None:
                                     with (
                                         ui.link(target="/map")
                                         .props('aria-label="Health Map"')
+                                        .classes("workspace-nav-link")
+                                    ):
+                                        ui.icon(icon).classes("workspace-nav-icon").props(
+                                            "aria-hidden=true"
+                                        )
+                                        ui.label(label).classes("workspace-nav-label")
+                                elif label == "Health Burden":
+                                    with (
+                                        ui.link(target="/health-burden")
+                                        .props('aria-label="Health Burden"')
+                                        .classes("workspace-nav-link")
+                                    ):
+                                        ui.icon(icon).classes("workspace-nav-icon").props(
+                                            "aria-hidden=true"
+                                        )
+                                        ui.label(label).classes("workspace-nav-label")
+                                elif label == "Health Priority":
+                                    with (
+                                        ui.link(target="/health-priority")
+                                        .props('aria-label="Health Priority"')
+                                        .classes("workspace-nav-link")
+                                    ):
+                                        ui.icon(icon).classes("workspace-nav-icon").props(
+                                            "aria-hidden=true"
+                                        )
+                                        ui.label(label).classes("workspace-nav-label")
+                                elif label == "AI Assistant":
+                                    with (
+                                        ui.link(target="/assistant")
+                                        .props('aria-label="AI Assistant"')
                                         .classes("workspace-nav-link")
                                     ):
                                         ui.icon(icon).classes("workspace-nav-icon").props(
@@ -845,10 +873,11 @@ def register_pages() -> None:
             ui.navigate.reload()
 
         with layout:
+            render_app_navigation(toggle_navigation)
             with (
                 ui.element("aside")
-                .props('id="workspace-sidebar" aria-label="Workspace navigation"')
-                .classes("workspace-sidebar")
+                .props('id="legacy-workspace-sidebar" aria-label="Legacy workspace navigation"')
+                .classes("workspace-sidebar legacy-sidebar")
             ):
                 with ui.element("div").classes("workspace-sidebar-brand"):
                     render_brand_lockup()
@@ -903,6 +932,36 @@ def register_pages() -> None:
                                     with (
                                         ui.link(target="/map")
                                         .props('aria-label="Health Map"')
+                                        .classes("workspace-nav-link")
+                                    ):
+                                        ui.icon(icon).classes("workspace-nav-icon").props(
+                                            "aria-hidden=true"
+                                        )
+                                        ui.label(label).classes("workspace-nav-label")
+                                elif label == "Health Burden":
+                                    with (
+                                        ui.link(target="/health-burden")
+                                        .props('aria-label="Health Burden"')
+                                        .classes("workspace-nav-link")
+                                    ):
+                                        ui.icon(icon).classes("workspace-nav-icon").props(
+                                            "aria-hidden=true"
+                                        )
+                                        ui.label(label).classes("workspace-nav-label")
+                                elif label == "Health Priority":
+                                    with (
+                                        ui.link(target="/health-priority")
+                                        .props('aria-label="Health Priority"')
+                                        .classes("workspace-nav-link")
+                                    ):
+                                        ui.icon(icon).classes("workspace-nav-icon").props(
+                                            "aria-hidden=true"
+                                        )
+                                        ui.label(label).classes("workspace-nav-label")
+                                elif label == "AI Assistant":
+                                    with (
+                                        ui.link(target="/assistant")
+                                        .props('aria-label="AI Assistant"')
                                         .classes("workspace-nav-link")
                                     ):
                                         ui.icon(icon).classes("workspace-nav-icon").props(
@@ -1019,7 +1078,7 @@ def register_pages() -> None:
                                 "Run synthetic pipeline",
                                 icon="play_arrow",
                                 on_click=run_synthetic,
-                            ).props("no-caps unelevated").classes("action-primary-button")
+                            ).props("no-caps outline").classes("data-secondary-button")
 
                             if selected_classification is None:
                                 classification_options = {
@@ -1118,9 +1177,8 @@ def register_pages() -> None:
                             if selected_study_area is None:
                                 upload_widget.disable()
                             ui.label(
-                                "Imports are recorded as downloaded and not assessed. "
-                                "No generic validation action is available for arbitrary "
-                                "local imports."
+                                "Imports are stored as downloaded and not validated. "
+                                "Review provenance and classification before use."
                             ).classes("quality-copy")
 
                     catalog_rows = [
@@ -1285,10 +1343,11 @@ def register_pages() -> None:
         )
 
         with layout:
+            render_app_navigation(toggle_navigation)
             with (
                 ui.element("aside")
-                .props('id="workspace-sidebar" aria-label="Workspace navigation"')
-                .classes("workspace-sidebar")
+                .props('id="legacy-workspace-sidebar" aria-label="Legacy workspace navigation"')
+                .classes("workspace-sidebar legacy-sidebar")
             ):
                 with ui.element("div").classes("workspace-sidebar-brand"):
                     render_brand_lockup()
@@ -1343,6 +1402,36 @@ def register_pages() -> None:
                                     with (
                                         ui.link(target="/map")
                                         .props('aria-label="Health Map"')
+                                        .classes("workspace-nav-link")
+                                    ):
+                                        ui.icon(icon).classes("workspace-nav-icon").props(
+                                            "aria-hidden=true"
+                                        )
+                                        ui.label(label).classes("workspace-nav-label")
+                                elif label == "Health Burden":
+                                    with (
+                                        ui.link(target="/health-burden")
+                                        .props('aria-label="Health Burden"')
+                                        .classes("workspace-nav-link")
+                                    ):
+                                        ui.icon(icon).classes("workspace-nav-icon").props(
+                                            "aria-hidden=true"
+                                        )
+                                        ui.label(label).classes("workspace-nav-label")
+                                elif label == "Health Priority":
+                                    with (
+                                        ui.link(target="/health-priority")
+                                        .props('aria-label="Health Priority"')
+                                        .classes("workspace-nav-link")
+                                    ):
+                                        ui.icon(icon).classes("workspace-nav-icon").props(
+                                            "aria-hidden=true"
+                                        )
+                                        ui.label(label).classes("workspace-nav-label")
+                                elif label == "AI Assistant":
+                                    with (
+                                        ui.link(target="/assistant")
+                                        .props('aria-label="AI Assistant"')
                                         .classes("workspace-nav-link")
                                     ):
                                         ui.icon(icon).classes("workspace-nav-icon").props(
@@ -1436,47 +1525,56 @@ def register_pages() -> None:
                             for facility_type in initial_facility_types:
                                 facility_options.setdefault(facility_type, facility_type)
 
-                            ui.label(
-                                "Analysis settings · "
+                            with ui.expansion(
+                                "Analysis configuration · "
                                 f"{configuration.travel_mode.title()} · "
-                                f"{configuration.metric_crs}"
-                            ).classes("accessibility-study-context")
-                            ui.label(
-                                f"Threshold options: {', '.join(map(str, thresholds))} minutes "
-                                f"({configuration.thresholds_source.replace('_', ' ')}). "
-                                f"Road speeds: "
-                                f"{configuration.road_speed_profile_source.replace('_', ' ')}. "
-                                f"Facility categories: "
-                                f"{configuration.facility_categories_source.replace('_', ' ')}."
-                            ).classes("text-caption")
-                            if configuration.compatibility_defaults:
+                                f"{configuration.metric_crs}",
+                                icon="tune",
+                            ).props("dense").classes(
+                                "w-full hr-secondary-disclosure accessibility-config-disclosure"
+                            ):
                                 ui.label(
-                                    "Compatibility defaults in use: "
-                                    + ", ".join(
-                                        item.replace("_", " ")
-                                        for item in configuration.compatibility_defaults
-                                    )
-                                    + "."
+                                    "Analysis settings · "
+                                    f"{configuration.travel_mode.title()} · "
+                                    f"{configuration.metric_crs}"
+                                ).classes("accessibility-study-context")
+                                ui.label(
+                                    f"Threshold options: {', '.join(map(str, thresholds))} minutes "
+                                    f"({configuration.thresholds_source.replace('_', ' ')}). "
+                                    "Road speeds: "
+                                    f"{configuration.road_speed_profile_source.replace('_', ' ')}. "
+                                    "Facility types: "
+                                    f"{configuration.facility_categories_source.replace('_', ' ')}."
                                 ).classes("text-caption")
+                                if configuration.compatibility_defaults:
+                                    ui.label(
+                                        "Compatibility defaults in use: "
+                                        + ", ".join(
+                                            item.replace("_", " ")
+                                            for item in configuration.compatibility_defaults
+                                        )
+                                        + "."
+                                    ).classes("text-caption")
 
-                            threshold_select = ui.select(
-                                options=thresholds,
-                                value=initial_threshold,
-                                label="Coverage threshold (minutes)",
-                            ).props("dense outlined")
-                            facility_filter = ui.select(
-                                options=facility_options,
-                                value=initial_facility_types,
-                                multiple=True,
-                                label="Facility types",
-                            ).props("dense outlined")
-                            ui.label(
-                                "An empty facility selection includes the study area's "
-                                "configured categories."
-                                if configuration.facility_categories
-                                else "An empty facility selection includes all mapped "
-                                "dataset categories."
-                            ).classes("quality-copy")
+                            with ui.element("div").classes("accessibility-controls"):
+                                threshold_select = ui.select(
+                                    options=thresholds,
+                                    value=initial_threshold,
+                                    label="Coverage threshold (minutes)",
+                                ).props("dense outlined")
+                                facility_filter = ui.select(
+                                    options=facility_options,
+                                    value=initial_facility_types,
+                                    multiple=True,
+                                    label="Facility types",
+                                ).props("dense outlined")
+                                ui.label(
+                                    "An empty facility selection includes the study area's "
+                                    "configured categories."
+                                    if configuration.facility_categories
+                                    else "An empty facility selection includes all mapped "
+                                    "dataset categories."
+                                ).classes("quality-copy")
 
                             if persisted.summary is not None:
                                 persisted_thresholds = ", ".join(
@@ -1721,6 +1819,18 @@ def register_pages() -> None:
                                                 kpi_label_setters[key] = label_element.set_text
                                                 kpi_value_setters[key] = value_element.set_text
                                     refresh_pending_state()
+                                    if persisted.evidence is not None:
+                                        render_accessibility_context(
+                                            persisted.evidence,
+                                            threshold_minutes=displayed,
+                                            heading="Persisted analysis context",
+                                        )
+                                    else:
+                                        ui.label(
+                                            "Analytical provenance is incomplete or inconsistent "
+                                            "for this persistence summary; the values above "
+                                            "are not presented as a fully contextualized result."
+                                        ).classes("hmap-banner-warn")
 
                                     with ui.element("div").classes("accessibility-layout"):
                                         boundary_geojson, facilities, center, boundary_notice = (
@@ -1737,6 +1847,7 @@ def register_pages() -> None:
                                                 center=center,
                                                 zoom=8,
                                             ).classes("accessibility-map")
+                                            configure_basemap(map_widget)
                                             map_widget.run_map_method(
                                                 "scrollWheelZoom.disable",
                                             )
@@ -1836,10 +1947,11 @@ def register_pages() -> None:
             ui.navigate.to(f"/priority?{query}")
 
         with layout:
+            render_app_navigation(toggle_navigation)
             with (
                 ui.element("aside")
-                .props('id="workspace-sidebar" aria-label="Workspace navigation"')
-                .classes("workspace-sidebar")
+                .props('id="legacy-workspace-sidebar" aria-label="Legacy workspace navigation"')
+                .classes("workspace-sidebar legacy-sidebar")
             ):
                 with ui.element("div").classes("workspace-sidebar-brand"):
                     render_brand_lockup()
@@ -1896,6 +2008,36 @@ def register_pages() -> None:
                                     with (
                                         ui.link(target="/map")
                                         .props('aria-label="Health Map"')
+                                        .classes("workspace-nav-link")
+                                    ):
+                                        ui.icon(icon).classes("workspace-nav-icon").props(
+                                            "aria-hidden=true"
+                                        )
+                                        ui.label(label).classes("workspace-nav-label")
+                                elif label == "Health Burden":
+                                    with (
+                                        ui.link(target="/health-burden")
+                                        .props('aria-label="Health Burden"')
+                                        .classes("workspace-nav-link")
+                                    ):
+                                        ui.icon(icon).classes("workspace-nav-icon").props(
+                                            "aria-hidden=true"
+                                        )
+                                        ui.label(label).classes("workspace-nav-label")
+                                elif label == "Health Priority":
+                                    with (
+                                        ui.link(target="/health-priority")
+                                        .props('aria-label="Health Priority"')
+                                        .classes("workspace-nav-link")
+                                    ):
+                                        ui.icon(icon).classes("workspace-nav-icon").props(
+                                            "aria-hidden=true"
+                                        )
+                                        ui.label(label).classes("workspace-nav-label")
+                                elif label == "AI Assistant":
+                                    with (
+                                        ui.link(target="/assistant")
+                                        .props('aria-label="AI Assistant"')
                                         .classes("workspace-nav-link")
                                     ):
                                         ui.icon(icon).classes("workspace-nav-icon").props(
@@ -2113,6 +2255,37 @@ def register_pages() -> None:
                                             ui.label(value).classes("priority-kpi-value")
                                             ui.label(note).classes("priority-kpi-note")
 
+                                evidence = load_accessibility_evidence(selected_id)
+                                if evidence is not None:
+                                    selected_components = cast(
+                                        dict[str, dict[str, float]],
+                                        selected_row["components"],
+                                    )
+                                    render_accessibility_context(
+                                        evidence,
+                                        threshold_minutes=selected_threshold,
+                                        coverage_percent=cast(
+                                            float | None,
+                                            selected_row["coverage_percent"],
+                                        ),
+                                        covered_population=selected_components[
+                                            "reachable_within_threshold"
+                                        ]["population"],
+                                        population_outside_threshold=affected,
+                                        coverage_note=(
+                                            "Coverage and the population complement are recomputed "
+                                            "from the same verified persisted accessibility cells "
+                                            "used by this screening view."
+                                        ),
+                                        heading="Screening analysis context",
+                                    )
+                                else:
+                                    ui.label(
+                                        "Analytical provenance is unavailable or inconsistent; "
+                                        "the screening values above are not presented as a "
+                                        "fully contextualized result."
+                                    ).classes("hmap-banner-warn")
+
                                 with ui.element("div").classes("priority-workspace"):
                                     with ui.element("section").classes("priority-map-panel"):
                                         ui.label("Population-raster-cell screening map").classes(
@@ -2136,6 +2309,7 @@ def register_pages() -> None:
                                             center=(center.y, center.x),
                                             zoom=8,
                                         ).classes("priority-map")
+                                        configure_basemap(map_widget)
                                         map_widget.generic_layer(
                                             name="geoJSON",
                                             args=[
@@ -2300,17 +2474,22 @@ def register_pages() -> None:
                                                     "Modeled coverage",
                                                     "Population not demonstrated",
                                                 ],
+                                                "top": 0,
+                                                "left": "center",
+                                                "itemGap": 16,
                                             },
                                             "grid": {
                                                 "left": 44,
                                                 "right": 20,
-                                                "top": 40,
-                                                "bottom": 36,
+                                                "top": 52,
+                                                "bottom": 48,
                                             },
                                             "xAxis": {
                                                 "type": "category",
                                                 "data": [str(row["threshold_min"]) for row in rows],
                                                 "name": "Minutes",
+                                                "nameLocation": "middle",
+                                                "nameGap": 26,
                                             },
                                             "yAxis": {
                                                 "type": "value",
@@ -2597,7 +2776,10 @@ def register_pages() -> None:
             with ui.row().classes("diagnostics-actions"):
                 ui.link("Check API liveness", "/api/health").classes("action-link action-secondary")
 
-    register_health_map_page()
+    register_map_center_page()
+    register_health_burden_page()
+    register_health_priority_page()
+    register_assistant_page()
     register_resource_planning_page()
 
 

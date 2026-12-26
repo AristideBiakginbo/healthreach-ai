@@ -23,6 +23,14 @@ app/
     schemas.py            Status and population-component contracts
     indicators.py         Access-priority and sensitivity calculations
     service.py            Study-area-scoped persisted-result access
+  health_burden/
+    schemas.py            Geographic, condition, indicator, observation, and source contracts
+    catalog.py            Health indicator and source catalog
+    ingestion.py          Explicit immutable snapshot ingestion
+    validation.py         Semantic source and observation checks
+    aggregation.py        Exact-geography compatibility checks
+    service.py            Deterministic persisted-data queries
+    providers/who_gho.py  WHO GHO TB incidence-rate adapter
   optimization/
     baseline.py           Explicit persisted-analysis selection and snapshot
     candidates.py         Deterministic weighted-medoid candidate generation
@@ -58,7 +66,11 @@ unvalidated until catalog and quality checks are complete.
 
 `GET /api/health` is a liveness signal only. The UI's data-readiness status is
 derived separately from local study-area metadata and the dataset catalog.
-There is no database, external service integration, or health dataset.
+M2 adds a typed health-burden catalog and an explicit WHO GHO adapter, but no
+WHO observation snapshot is bundled by default. Health API reads and startup
+do not make external requests. See
+`docs/health-burden-methodology.md` for indicator semantics, licensing,
+geographic safeguards, and ingestion instructions.
 
 ## Phase 3 geospatial boundary
 
@@ -175,6 +187,24 @@ Future work may add scenario comparisons, simulation, AI-assisted planning,
 and impact evaluation and reporting. These are not implemented services. Do
 not build a global-scale ingestion pipeline or worldwide dataset for the
 hackathon; validate a bounded study area first.
+
+M2 health-burden services return typed, provenance-bearing observations and
+explicit availability/gap states. A study-area storage namespace is not the
+observation's geographic scope. Snapshot persistence supports any catalogued
+`source_dataset_id` with SHA-256 checksum verification (`ingestion.py`),
+curated CSV/JSON ingestion (`providers/curated_table.py`), context-separated
+queries (`get_health_burden_context` / `GET /api/health-burden/context`), and
+comparability-gated temporal trends (`analyze_health_burden_trend` / `GET
+/api/health-burden/trends`).
+
+M3 adds the explainable Health Priority Engine (`app/priority/`,
+`GET/POST /api/priority/assess`, `GET /api/priority/sensitivity`, `/health-priority`),
+the deterministic-first AI
+Agent Orchestration Engine (`app/agent/`, `GET /api/agent/status`,
+`GET /api/agent/tools`, `POST /api/agent/chat`, `POST /api/agent/reset`,
+`/assistant`), and non-downscaled burden/priority summary cards on `/map`.
+Optional LLM synthesis is server-side only and falls back safely to
+deterministic mode when unconfigured or unavailable.
 
 ## Decision-support safeguards
 

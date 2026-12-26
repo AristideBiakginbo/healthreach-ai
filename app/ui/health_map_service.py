@@ -31,7 +31,10 @@ from app.geospatial.configuration import (
     AccessibilityConfiguration,
     resolve_accessibility_configuration,
 )
+from app.geospatial.evidence import AccessibilityEvidence, load_accessibility_evidence
 from app.geospatial.service import (
+    AccessibilityProvenanceAssessment,
+    assess_accessibility_provenance,
     authoritative_road_graph_crs,
     source_checksums,
 )
@@ -205,6 +208,11 @@ class HealthMapBundle:
     accessibility_created_at: str | None = None
     accessibility_algorithm_version: str | None = None
     accessibility_facility_types: tuple[str, ...] = ()
+    accessibility_dataset_fingerprint: str | None = None
+    accessibility_configuration_fingerprint: str | None = None
+    accessibility_result_fingerprint: str | None = None
+    accessibility_travel_mode: str | None = None
+    accessibility_connector_speed_mps: float | None = None
     accessibility_note: str = ""
     modeled_population_total: float | None = None
     population_reference_year: int | None = None
@@ -220,6 +228,7 @@ class HealthMapBundle:
     selected_solution_id: str | None = None
     limitations: tuple[str, ...] = ()
     provenance_items: tuple[tuple[str, str], ...] = ()
+    accessibility_evidence: AccessibilityEvidence | None = None
 
     @property
     def has_map_geometry(self) -> bool:
@@ -326,14 +335,6 @@ def _read_json_object(path: Path) -> dict[str, object] | None:
     return cast(dict[str, object], payload) if isinstance(payload, dict) else None
 
 
-def _is_sha256_hex(value: object) -> bool:
-    return (
-        isinstance(value, str)
-        and len(value) == 64
-        and all(ch in "0123456789abcdef" for ch in value)
-    )
-
-
 def _metadata_matches_current(
     study_area: StudyArea,
     metadata: dict[str, object],
@@ -345,77 +346,14 @@ def _metadata_matches_current(
     Performs zero road-graph parsing and reuses a precomputed checksum dictionary.
     """
 
-    saved_checksums = metadata.get("dataset_checksums")
-    if not isinstance(saved_checksums, dict):
-        return False, "Persisted accessibility metadata is missing source dataset checksums."
-    if saved_checksums != current_checksums:
-        return (
-            False,
-            "Source datasets have changed since this accessibility analysis was produced.",
-        )
-
-    if metadata.get("study_area_id") != study_area.study_area_id:
-        return False, "Persisted accessibility analysis belongs to a different study area."
-
-    if configuration is None:
-        return False, "Study-area accessibility configuration is incomplete or invalid."
-
-    road_checksum = saved_checksums.get("roads.graphml")
-    if not isinstance(road_checksum, str):
-        return False, "Persisted accessibility metadata is missing its road-graph checksum."
-
-    parameters = metadata.get("parameters")
-    if not isinstance(parameters, dict):
-        return False, "Persisted accessibility metadata is missing analysis parameters."
-
-    nested_present = "configuration_fingerprint" in parameters
-    root_present = "configuration_fingerprint" in metadata
-    if nested_present or root_present:
-        saved_fp = (
-            parameters["configuration_fingerprint"]
-            if nested_present
-            else metadata["configuration_fingerprint"]
-        )
-        if not _is_sha256_hex(saved_fp):
-            return False, "Persisted configuration fingerprint is invalid."
-        if root_present and metadata["configuration_fingerprint"] != saved_fp:
-            return False, "Persisted configuration fingerprints do not agree."
-        saved_graph_crs = parameters.get("road_graph_source_crs")
-        saved_graph_prov = parameters.get("road_graph_crs_provenance")
-        if not isinstance(saved_graph_crs, str) or not isinstance(saved_graph_prov, str):
-            return False, "Persisted road-graph CRS provenance is incomplete."
-        declaration = authoritative_road_graph_crs(study_area.study_area_id, road_checksum)
-        if declaration is not None and saved_graph_crs != declaration.crs:
-            return False, "Persisted road-graph CRS conflicts with the validated catalog."
-        if declaration is None and saved_graph_prov.startswith("validated_catalog:"):
-            return False, "Catalog road-graph CRS provenance is no longer available."
-        if saved_graph_prov not in {
-            "embedded_graphml",
-            declaration.provenance if declaration is not None else "",
-        }:
-            return False, "Persisted road-graph CRS provenance is unrecognized."
-        if saved_fp != configuration.fingerprint:
-            return (
-                False,
-                "Study-area configuration changed since this accessibility analysis was produced.",
-            )
-        return True, ""
-
-    # Legacy v2 compatibility: accept only if checksums match and no conflicting config overrides.
-    if metadata.get("algorithm_version") == "healthreach-accessibility-v2":
-        if (
-            configuration.travel_mode == "driving"
-            and configuration.thresholds_source == "legacy_compatibility_default"
-            and configuration.road_speed_profile_source == "legacy_compatibility_profile"
-            and not configuration.facility_categories
-        ):
-            return True, ""
-        return (
-            False,
-            "Legacy v2 accessibility output predates the current study-area configuration.",
-        )
-
-    return False, "Persisted accessibility analysis lacks configuration provenance."
+    assessment = assess_accessibility_provenance(
+        study_area_directory(study_area.study_area_id),
+        configuration,
+        metadata=metadata,
+        current_checksums=current_checksums,
+        study_area_id=study_area.study_area_id,
+    )
+    return assessment.is_current, assessment.reason
 
 
 def _load_boundary_layer(
@@ -564,6 +502,8 @@ def _load_facilities_layer(
                     "geometry": {"type": "Point", "coordinates": [lon, lat]},
                     "properties": {
                         "category": "mapped_facility",
+                        "index": len(features),
+                        "name": name,
                         "facility_type": facility_type,
                         "color": color,
                         "tooltip": tooltip,
@@ -975,6 +915,15 @@ def _load_cell_derived_layers(
         "accessibility_created_at": None,
         "accessibility_algorithm_version": None,
         "accessibility_facility_types": (),
+        "accessibility_dataset_fingerprint": None,
+        "accessibility_configuration_fingerprint": None,
+        "accessibility_result_fingerprint": None,
+        "accessibility_travel_mode": None,
+        "accessibility_connector_speed_mps": None,
+        "accessibility_evidence": None,
+        "accessibility_fingerprint_schema": "unavailable",
+        "accessibility_result_fingerprint_status": "unavailable",
+        "accessibility_currentness_reason": "",
         "accessibility_note": "No persisted accessibility analysis found.",
         "thresholds": (),
         "selected_threshold": None,
@@ -1006,12 +955,25 @@ def _load_cell_derived_layers(
     except ValueError:
         configuration = None
 
-    is_current, freshness_reason = _metadata_matches_current(
-        study_area,
-        metadata,
-        current_checksums,
-        configuration,
+    road_graph_checksum = current_checksums.get("roads.graphml")
+    road_graph_declaration = (
+        authoritative_road_graph_crs(
+            study_area.study_area_id,
+            road_graph_checksum,
+        )
+        if road_graph_checksum is not None
+        else None
     )
+    assessment: AccessibilityProvenanceAssessment = assess_accessibility_provenance(
+        directory,
+        configuration,
+        metadata=metadata,
+        current_checksums=current_checksums,
+        study_area_id=study_area.study_area_id,
+        road_graph_declaration=road_graph_declaration,
+    )
+    is_current = assessment.is_current
+    freshness_reason = assessment.reason
     analysis_id = (
         str(metadata["analysis_id"])
         if isinstance(metadata.get("analysis_id"), str)
@@ -1027,6 +989,48 @@ def _load_cell_derived_layers(
         if isinstance(metadata.get("algorithm_version"), str)
         else None
     )
+    parameters = cast(dict[str, object], metadata.get("parameters") or {})
+    result["accessibility_fingerprint_schema"] = assessment.fingerprint_schema
+    result["accessibility_result_fingerprint_status"] = (
+        assessment.result_fingerprint_status
+    )
+    result["accessibility_currentness_reason"] = assessment.reason
+    dataset_fingerprint = (
+        str(metadata["dataset_fingerprint"])
+        if isinstance(metadata.get("dataset_fingerprint"), str)
+        else None
+    )
+    result["accessibility_configuration_fingerprint"] = (
+        str(parameters["configuration_fingerprint"])
+        if isinstance(parameters.get("configuration_fingerprint"), str)
+        else (
+            str(metadata["configuration_fingerprint"])
+            if isinstance(metadata.get("configuration_fingerprint"), str)
+            else None
+        )
+    )
+    result["accessibility_result_fingerprint"] = (
+        str(parameters["result_fingerprint"])
+        if isinstance(parameters.get("result_fingerprint"), str)
+        else None
+    )
+    result["accessibility_travel_mode"] = (
+        str(parameters["travel_mode"])
+        if isinstance(parameters.get("travel_mode"), str)
+        else None
+    )
+    raw_connector_speed = parameters.get("connector_speed_mps")
+    result["accessibility_connector_speed_mps"] = (
+        float(raw_connector_speed)
+        if isinstance(raw_connector_speed, (int, float))
+        and not isinstance(raw_connector_speed, bool)
+        else None
+    )
+    result["accessibility_dataset_fingerprint"] = dataset_fingerprint
+    configuration_fingerprint = result["accessibility_configuration_fingerprint"]
+    result_fingerprint = result["accessibility_result_fingerprint"]
+    travel_mode = result["accessibility_travel_mode"]
+    connector_speed_mps = result["accessibility_connector_speed_mps"]
 
     if not is_current:
         stale_note = f"Stale: {freshness_reason}"
@@ -1034,6 +1038,11 @@ def _load_cell_derived_layers(
         result["accessibility_analysis_id"] = analysis_id
         result["accessibility_created_at"] = created_at
         result["accessibility_algorithm_version"] = algorithm_version
+        result["accessibility_dataset_fingerprint"] = dataset_fingerprint
+        result["accessibility_configuration_fingerprint"] = configuration_fingerprint
+        result["accessibility_result_fingerprint"] = result_fingerprint
+        result["accessibility_travel_mode"] = travel_mode
+        result["accessibility_connector_speed_mps"] = connector_speed_mps
         result["accessibility_note"] = stale_note
         result["accessibility_meta"] = MapLayerMeta(
             layer_id="accessibility",
@@ -1092,6 +1101,26 @@ def _load_cell_derived_layers(
             chosen_threshold = 30
         else:
             chosen_threshold = thresholds[0]
+
+    summary = _read_json_object(directory / "accessibility-summary.json")
+    evidence = load_accessibility_evidence(
+        study_area.study_area_id,
+        metadata=metadata,
+        summary=summary,
+        configuration=configuration,
+        current_checksums=current_checksums,
+        assessment=assessment,
+    )
+    if evidence is not None:
+        result["accessibility_evidence"] = evidence
+        result["accessibility_dataset_fingerprint"] = evidence.dataset_fingerprint
+        result["accessibility_configuration_fingerprint"] = (
+            evidence.configuration_fingerprint
+        )
+        result["accessibility_result_fingerprint"] = evidence.result_fingerprint
+        result["accessibility_travel_mode"] = evidence.travel_mode
+        result["accessibility_connector_speed_mps"] = evidence.connector_speed_mps
+        facility_types = evidence.facility_categories
 
     try:
         frame = gpd.read_parquet(cells_path)
@@ -1490,21 +1519,158 @@ def load_health_map_bundle(
     area_title = study_area.administrative_region or study_area.country_name
     acc_id = cell_data["accessibility_analysis_id"]
     acc_ver = cell_data["accessibility_algorithm_version"]
-    provenance_items: list[tuple[str, str]] = [
-        ("Study area", f"{area_title} ({study_area.iso_country_code})"),
-        ("Classification", cls_label),
-        ("Study-area status", study_area.data_availability.value.replace("_", " ")),
-        ("Projected CRS", study_area.projected_crs or "Not configured"),
-        ("Population source", population_source_label or "Unavailable"),
-        (
-            "Accessibility analysis",
-            f"{acc_id} ({acc_ver})" if acc_id else "Unavailable",
-        ),
-        (
-            "Accessibility date",
-            cell_data["accessibility_created_at"] or "Unavailable",
-        ),
-    ]
+    evidence = cell_data["accessibility_evidence"]
+    if evidence is not None:
+        selected_row = evidence.row_for(cell_data["selected_threshold"])
+        provenance_items = [
+            ("Study area", f"{evidence.study_area_name} ({study_area.iso_country_code})"),
+            ("Classification", cls_label),
+            ("Study-area status", study_area.data_availability.value.replace("_", " ")),
+            ("Projected CRS", study_area.projected_crs or "Not configured"),
+            ("Population dataset", evidence.population_dataset_label),
+            (
+                "Modeled population denominator",
+                (
+                    f"{evidence.total_valid_population:,.2f} modeled people"
+                    if evidence.total_valid_population is not None
+                    else "Unavailable"
+                ),
+            ),
+            ("Accessibility analysis", f"{evidence.analysis_id} ({evidence.algorithm_version})"),
+            ("Analysis timestamp", evidence.created_at or "Unavailable"),
+            (
+                "Facility categories",
+                ", ".join(evidence.facility_categories) or "Unavailable",
+            ),
+            (
+                "Included mapped facilities",
+                (
+                    f"{evidence.included_facility_count:,}"
+                    if evidence.included_facility_count is not None
+                    else "Unavailable"
+                ),
+            ),
+            (
+                "Travel mode",
+                evidence.travel_mode.title() if evidence.travel_mode else "Unavailable",
+            ),
+            (
+                "Accessibility threshold",
+                (
+                    f"{selected_row.threshold_minutes} minutes"
+                    if selected_row is not None
+                    else "Unavailable"
+                ),
+            ),
+            (
+                "Modeled coverage",
+                (
+                    f"{selected_row.coverage_percent:.2f}%"
+                    if selected_row is not None
+                    and selected_row.coverage_percent is not None
+                    else "Unavailable"
+                ),
+            ),
+            (
+                "Population within modeled threshold",
+                (
+                    f"{selected_row.covered_population:,.2f} modeled people"
+                    if selected_row is not None
+                    and selected_row.covered_population is not None
+                    else "Unavailable"
+                ),
+            ),
+            (
+                (
+                    "Population outside the modeled "
+                    f"{selected_row.threshold_minutes}-minute accessibility threshold"
+                    if selected_row is not None
+                    else "Population outside the modeled accessibility threshold"
+                ),
+                (
+                    f"{selected_row.population_outside_threshold:,.2f} modeled people "
+                    "(complement; not confirmed medical deprivation)"
+                    if selected_row is not None
+                    and selected_row.population_outside_threshold is not None
+                    else "Unavailable"
+                ),
+            ),
+            (
+                "Connector speed",
+                (
+                    f"{evidence.connector_speed_mps:g} m/s"
+                    if evidence.connector_speed_mps is not None
+                    else "Unavailable"
+                ),
+            ),
+            ("Dataset fingerprint", evidence.dataset_fingerprint or "Unavailable"),
+            (
+                "Legacy configuration fingerprint (v1)",
+                evidence.configuration_fingerprint or "Unavailable",
+            ),
+            (
+                "Result-affecting fingerprint (v2)",
+                evidence.result_fingerprint
+                or (
+                    "Unavailable — this artifact predates result-fingerprint v2; "
+                    "the legacy configuration fingerprint is not reinterpreted as v2."
+                ),
+            ),
+            (
+                "Fingerprint verification",
+                (
+                    "Result-fingerprint v2 verified"
+                    if evidence.result_fingerprint_status == "verified"
+                    else "Legacy configuration fingerprint verified; run-specific "
+                    "result-fingerprint v2 unavailable"
+                ),
+            ),
+        ]
+    else:
+        provenance_items = [
+            ("Study area", f"{area_title} ({study_area.iso_country_code})"),
+            ("Classification", cls_label),
+            ("Study-area status", study_area.data_availability.value.replace("_", " ")),
+            ("Projected CRS", study_area.projected_crs or "Not configured"),
+            ("Population source", population_source_label or "Unavailable"),
+            (
+                "Accessibility analysis",
+                f"{acc_id} ({acc_ver})" if acc_id else "Unavailable",
+            ),
+            (
+                "Accessibility date",
+                cell_data["accessibility_created_at"] or "Unavailable",
+            ),
+            (
+                "Facility categories",
+                (
+                    ", ".join(cell_data["accessibility_facility_types"])
+                    if cell_data["accessibility_facility_types"]
+                    else "Unavailable"
+                ),
+            ),
+            ("Travel mode", cell_data["accessibility_travel_mode"] or "Unavailable"),
+            (
+                "Connector speed",
+                (
+                    f"{cell_data['accessibility_connector_speed_mps']:g} m/s"
+                    if cell_data["accessibility_connector_speed_mps"] is not None
+                    else "Unavailable"
+                ),
+            ),
+            (
+                "Dataset fingerprint",
+                cell_data["accessibility_dataset_fingerprint"] or "Unavailable",
+            ),
+            (
+                "Legacy configuration fingerprint (v1)",
+                cell_data["accessibility_configuration_fingerprint"] or "Unavailable",
+            ),
+            (
+                "Result-affecting fingerprint (v2)",
+                cell_data["accessibility_result_fingerprint"] or "Unavailable",
+            ),
+        ]
     if active_solution_id is not None:
         chosen = next(
             (item for item in solutions if item.solution_id == active_solution_id),
@@ -1534,6 +1700,15 @@ def load_health_map_bundle(
         accessibility_created_at=cell_data["accessibility_created_at"],
         accessibility_algorithm_version=cell_data["accessibility_algorithm_version"],
         accessibility_facility_types=cell_data["accessibility_facility_types"],
+        accessibility_dataset_fingerprint=cell_data["accessibility_dataset_fingerprint"],
+        accessibility_configuration_fingerprint=cell_data[
+            "accessibility_configuration_fingerprint"
+        ],
+        accessibility_result_fingerprint=cell_data["accessibility_result_fingerprint"],
+        accessibility_travel_mode=cell_data["accessibility_travel_mode"],
+        accessibility_connector_speed_mps=cell_data[
+            "accessibility_connector_speed_mps"
+        ],
         accessibility_note=cell_data["accessibility_note"],
         modeled_population_total=population_total,
         population_reference_year=population_year,
@@ -1549,6 +1724,7 @@ def load_health_map_bundle(
         selected_solution_id=active_solution_id,
         limitations=tuple(limitations),
         provenance_items=tuple(provenance_items),
+        accessibility_evidence=evidence,
     )
 
 
